@@ -11,6 +11,7 @@ import { runPrompt, resolveProvider } from './commands/prompt.js';
 import { runAll, ensureAllConsent } from './commands/all.js';
 import { configGet, configSet } from './commands/config.js';
 import { runChat } from './commands/chat.js';
+import { newProjectCommand } from './commands/newProject.js';
 import { demoCommand } from './commands/demo.js';
 import {
   getBalance,
@@ -160,10 +161,17 @@ program
   });
 
 program
-  .command('new')
-  .description('Start a fresh chat session')
-  .action(async () => {
-    await runChat({ fresh: true });
+  .command('new [words...]')
+  .description('Start a fresh chat session; with a website or a description, start a business project on mod8.ai')
+  .option('--about <text>', 'a few words about the business')
+  .option('--name <name>', 'project name (taken from the website if left out)')
+  .addHelpText('after', '\nExamples:\n  mod8 new                          fresh chat session\n  mod8 new yourbusiness.com         new project from your website\n  mod8 new "We bake bread in Granada"   new project from a description')
+  .action(async (words: string[] = [], opts: { about?: string; name?: string }) => {
+    if (!words.length && !opts.about) {
+      await runChat({ fresh: true });
+      return;
+    }
+    await newProjectCommand(words, opts);
   });
 
 program
