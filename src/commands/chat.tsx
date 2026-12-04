@@ -31,11 +31,7 @@ import {
   isRideAlong,
   type Topic,
 } from '../agent/topicRouter.js';
-import {
-  loadPrefs,
-  recordPick,
-  type RoutingPrefs,
-} from '../agent/routingPrefs.js';
+import { loadPrefs, type RoutingPrefs } from '../agent/routingPrefs.js';
 import { buildAgentSystemPrompt } from '../agent/systemPrompt.js';
 import { readProjectContext } from '../agent/projectContext.js';
 import { shapeProjectContextForProvider } from '../agent/contextShaping.js';
@@ -54,7 +50,7 @@ import { buildHostSystem, readHostContext } from '../providers/hostSystem.js';
 import { buildWorkSystem } from '../providers/workSystem.js';
 import { workerNameFor } from '../providers/displayName.js';
 import { classifyError } from '../util/errors.js';
-import { formatCost } from '../providers/pricing.js';
+import { formatCost, priceFor } from '../providers/pricing.js';
 import type { StreamUsage } from '../providers/types.js';
 import {
   type Session,
@@ -104,7 +100,14 @@ import {
   parsePreviewCommand,
   PREVIEW_AUTO_SENTINEL,
 } from './intentRouting.js';
-import { appendDecision, readRecent, digest } from '../storage/routingLog.js';
+import {
+  appendRow as appendLedgerRow,
+  classifyJobKind,
+  digest,
+  formatRow as formatLedgerRow,
+  readAll as readLedger,
+  summarizeByJobKind,
+} from '../storage/turnLedger.js';
 import { readRecentCrashes, CRASH_LOG_PATH } from '../storage/crashLog.js';
 import {
   getBalance,
@@ -942,7 +945,9 @@ export function App({
     currentTopic: Topic | null;
     recommendedFor: Set<Topic>;
     userOverrode: boolean;
-  }>({ currentTopic: null, recommendedFor: new Set(), userOverrode: false });
+    /** topic -> provider the panel recommended this session (for overrideOf). */
+    recommendedProvider: Map<Topic, string>;
+  }>({ currentTopic: null, recommendedFor: new Set(), userOverrode: false, recommendedProvider: new Map() });
   // Per-user routing preferences — counts how many times each provider
   // got picked for each topic.  Loaded once on mount, refreshed after
   // every recordPick so the next comparison-panel render reflects the
@@ -1168,6 +1173,19 @@ export function App({
     // the rest of this session.  We don't pester someone who already
     // picked their tool.  Reset on /clear.
     sessionTopicRef.current.userOverrode = true;
+    {
+      const t = sessionTopicRef.current.currentTopic;
+      const rec = t ? sessionTopicRef.current.recommendedProvider.get(t) : undefined;
+      if (t && rec && rec !== resolvedId) {
+        void appendLedgerRow({
+          kind: 'override',
+          ts: Date.now(),
+          topic: t,
+          provider: resolvedId,
+          overrideOf: rec,
+        });
+      }
+    }
     const speaker = workSpeakerFromEntry(resolvedId, entry);
     // Banner: if the user's hint matches the speaker name we're showing, it's
     // just "<name> mode".  Otherwise show the mapping so they know what just
@@ -1452,6 +1470,7 @@ export function App({
         currentTopic: null,
         recommendedFor: new Set(),
         userOverrode: false,
+        recommendedProvider: new Map(),
       };
       goalRef.current = null;
       killAllPreviewProcs();
@@ -1567,25 +1586,30 @@ export function App({
     }
 
     if (isWhyCommand(value)) {
-      const recent = await readRecent(10);
-      if (recent.length === 0) {
+      const all = await readLedger();
+      if (all.length === 0) {
         append({
           kind: 'info',
-          text: "/why: no routing decisions logged yet — send a coding prompt in work mode and mod8 will recommend a provider.",
+          text: '/why: the ledger is empty. Every work-mode turn is recorded here once you send one.',
         });
         return;
       }
-      const fmt = (d: typeof recent[number]) => {
-        const ago = Math.max(1, Math.floor((Date.now() - d.ts) / 1000));
-        const when = ago < 60 ? `${ago}s ago` : ago < 3600 ? `${Math.floor(ago/60)}m ago` : `${Math.floor(ago/3600)}h ago`;
-        const tag = d.personalized ? '★ your pick' : 'curated';
-        return `  ${when}  topic=${d.topic}  →  ${d.picked}  (${tag})\n    ${d.reason}`;
-      };
+      const recent = all.slice(-10).reverse();
+      const kinds = summarizeByJobKind(all)
+        .filter((k) => k.turns > 0)
+        .map((k) => {
+          const provs = Object.entries(k.byProvider)
+            .sort((x, y) => y[1] - x[1])
+            .map(([p, n]) => `${p} ${n}`)
+            .join(', ');
+          return `  ${k.jobKind.padEnd(7)} ${k.turns} turn${k.turns === 1 ? '' : 's'}, ${k.errors} error${k.errors === 1 ? '' : 's'}, $${k.costUsd.toFixed(4)}  (${provs})`;
+        });
       append({
         kind: 'info',
         text:
-          `mod8 routing — last ${recent.length} decision${recent.length === 1 ? '' : 's'}:\n` +
-          recent.map(fmt).join('\n'),
+          `mod8 ledger, last ${recent.length} row${recent.length === 1 ? '' : 's'}:\n` +
+          recent.map((r) => formatLedgerRow(r)).join('\n') +
+          (kinds.length ? `\n\nby job kind:\n${kinds.join('\n')}` : ''),
       });
       return;
     }
@@ -1985,6 +2009,13 @@ export function App({
     if (!opts?.replay) append({ kind: 'user', text, mode: currentMode, speaker: userSpeaker });
     persist();
 
+    // Every work turn gets a ledger row, ride-along topics included, so
+    // tests and review jobs are recorded like any other work.
+    const turnTopic = classifyTopic(text);
+    const turnJobKind = classifyJobKind(text);
+    const turnStartedAt = Date.now();
+    let turnError: string | undefined;
+
     // Topic-aware comparison panel — only fires in WORK mode when the
     // subject of the work genuinely shifts (not on every prompt).  Shows
     // the full 4-provider comparison (Speed / $/turn / Code / Performance
@@ -2010,14 +2041,17 @@ export function App({
               text: renderComparison(comp, workIdRef.current),
             });
             sessionTopicRef.current.recommendedFor.add(topic);
-            void appendDecision({
+            sessionTopicRef.current.recommendedProvider.set(topic, comp.recommendedProvider);
+            void appendLedgerRow({
+              kind: 'recommend',
               ts: Date.now(),
+              jobKind: turnJobKind,
               topic,
-              picked: comp.recommendedProvider,
+              recommended: comp.recommendedProvider,
               candidates: comp.rows.map((r) => r.provider),
               reason: comp.rows[0]!.why,
-              promptDigest: digest(text),
               personalized: comp.isPersonalized,
+              promptDigest: digest(text),
             });
           }
         }
@@ -2374,6 +2408,7 @@ export function App({
         aborted = true;
       } else {
         errored = true;
+        turnError = (err instanceof Error ? err.message : String(err)).slice(0, 300);
         if (!collected) sessionRef.current.messages.pop();
         // Diagnose the error per-kind and surface a structured explanation:
         // short summary (with HTTP code + quoted raw message) → long fixes,
@@ -2527,6 +2562,45 @@ export function App({
       aborterRef.current = null;
     }
 
+    if (currentMode === 'work') {
+      // Recommendation context: a ride-along prompt (tests, bug-fix, docs)
+      // inherits the session's current topic for overrideOf purposes.
+      const recTopic = isRideAlong(turnTopic)
+        ? sessionTopicRef.current.currentTopic
+        : turnTopic;
+      const recommended = recTopic
+        ? sessionTopicRef.current.recommendedProvider.get(recTopic)
+        : undefined;
+      const inTok = usage?.inputTokens;
+      const outTok = usage?.outputTokens;
+      void appendLedgerRow({
+        kind: 'turn',
+        ts: turnStartedAt,
+        jobKind: turnJobKind,
+        topic: turnTopic,
+        provider: providerId,
+        model,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        costUsd:
+          usage?.costUsd ||
+          (typeof inTok === 'number' && typeof outTok === 'number'
+            ? priceFor(model, inTok, outTok)
+            : undefined),
+        durationMs: Date.now() - turnStartedAt,
+        outcome: aborted ? 'aborted' : errored ? 'error' : 'ok',
+        error: errored ? turnError : undefined,
+        promptDigest: digest(text),
+        recommended,
+        overrideOf: recommended && recommended !== providerId ? recommended : undefined,
+        source: 'chat',
+      }).then(() =>
+        loadPrefs().then((p) => {
+          prefsRef.current = p;
+        })
+      );
+    }
+
     // Silent retry on the next tank.  Runs AFTER the finally so the aborter
     // is clean, and returns because the replay owns the rest of the turn —
     // including clearing the streaming state and draining the queue.
@@ -2543,20 +2617,7 @@ export function App({
       if (currentMode === 'work') {
         consecutiveWorkErrorsRef.current = 0;
         if (lastWorkError !== null) setLastWorkError(null);
-        // Personalization: tally THIS (topic, provider) pick so the next
-        // comparison panel reflects the user's actual habits.  We only
-        // count work-mode turns on non-ride-along topics — ride-along
-        // categories (bug-fix/tests/docs) don't carry a topic signal,
-        // and host-mode turns aren't a "provider choice" by the user.
-        const topicNow = sessionTopicRef.current.currentTopic;
-        if (topicNow && !isRideAlong(topicNow)) {
-          const pickedProvider = workIdRef.current;
-          void recordPick(topicNow, pickedProvider).then(() =>
-            loadPrefs().then((p) => {
-              prefsRef.current = p;
-            })
-          );
-        }
+        // Personalization now comes from the ledger row written above.
       }
 
       const switchTo = detectSwitch(collected, currentMode, hostAvailable);

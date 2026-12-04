@@ -48,6 +48,7 @@ import { devHostAsk } from './commands/devHostAsk.js';
 import { devResolve } from './commands/devResolve.js';
 import { devProjectInfo } from './commands/devProjectInfo.js';
 import { devRoutingPrefs } from './commands/devRoutingPrefs.js';
+import { devLedger } from './commands/devLedger.js';
 import { devWorkAsk } from './commands/devWorkAsk.js';
 import { devSimulate } from './commands/devSimulate.js';
 import { devHostSystem } from './commands/devHostSystem.js';
@@ -654,6 +655,14 @@ program
   .description('debug only — drive loadPrefs / recordPick / preferredProviderFor')
   .action(async (action: string, arg1?: string, arg2?: string) => {
     await devRoutingPrefs(action, arg1, arg2);
+  });
+
+// Dev endpoint: drive the turn ledger (one row per work turn).
+program
+  .command('dev:ledger <action> [args...]')
+  .description('debug only — drive the turn ledger (classify / turn / recommend / override / recent / summary / why)')
+  .action(async (action: string, args: string[] = []) => {
+    await devLedger(action, args);
   });
 
 // Dev endpoint: one-shot through WORK-mode system prompt for the given

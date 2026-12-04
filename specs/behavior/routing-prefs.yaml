@@ -2,8 +2,8 @@ name: behavior — per-user routing preferences
 description: |
   mod8 learns the user's routing habits.  Every time the chat layer
   finishes a successful work-mode turn on a non-ride-along topic, it
-  increments a (topic, provider) counter in
-  $MOD8_CONFIG_DIR/routing-prefs.json.
+  writes a turn row to $MOD8_CONFIG_DIR/ledger.jsonl, and the
+  (topic, provider) counts are derived from those rows (see ledger.yaml).
 
   The comparison panel then uses those counts to float the user's
   preferred provider into row 0 — so after a week of use, the panel
@@ -11,7 +11,7 @@ description: |
 
   This spec pins:
     1. A missing prefs file yields {} (load is best-effort).
-    2. recordPick creates the file + counter on first call.
+    2. recordPick creates the first ledger row + counter on first call.
     3. Counters accumulate across calls.
     4. preferredProviderFor returns null below the minPicks threshold
        (so a single accidental override never flips the recommendation).
@@ -102,12 +102,12 @@ tests:
     expect:
       stdout_contains: '{"topic":"frontend-ui","preferred":"anthropic"} | {"topic":"backend-api","preferred":"openai"}'
 
-  - name: prefs file is written with mode 0600 (private)
+  - name: the ledger file behind prefs is written with mode 0600 (private)
     setup:
       - shell: |
           mod8 dev:routing-prefs record frontend-ui anthropic > /dev/null
     shell: |
-      stat -f '%Lp' $MOD8_CONFIG_DIR/routing-prefs.json 2>/dev/null \
-        || stat -c '%a' $MOD8_CONFIG_DIR/routing-prefs.json
+      stat -f '%Lp' $MOD8_CONFIG_DIR/ledger.jsonl 2>/dev/null \
+        || stat -c '%a' $MOD8_CONFIG_DIR/ledger.jsonl
     expect:
       stdout_contains: '600'
