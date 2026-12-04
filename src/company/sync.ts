@@ -226,6 +226,8 @@ export interface SyncResult {
   projects: SyncProjectResult[];
   decisionsApplied: number;
   decisionsFailed: number;
+  /** Team summary (names + counts) sent to the Models page; error text if it did not go. */
+  team?: { sent: boolean; error?: string };
 }
 
 export interface SyncOptions { slug?: string; dryRun?: boolean }
@@ -260,13 +262,24 @@ export async function runSync(opts: SyncOptions = {}): Promise<SyncResult> {
   }
   if (acks.length) await post('ackCompanyDecisions', auth.mod8Key, { items: acks });
 
-  return { dryRun: false, apiBase: base, projects: results, decisionsApplied: applied, decisionsFailed: failed };
+  // The Models page: names and counts only.  A failure here never fails the sync.
+  let team: SyncResult['team'];
+  try {
+    const { teamSummary } = await import('../team/view.js');
+    await post('syncTeam', auth.mod8Key, { team: await teamSummary() });
+    team = { sent: true };
+  } catch (err) {
+    team = { sent: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  return { dryRun: false, apiBase: base, projects: results, decisionsApplied: applied, decisionsFailed: failed, team };
 }
 
 /** The short table `mod8 sync` and `/sync` print. */
 export function renderSync(r: SyncResult): string {
   const out: string[] = [];
-  if (r.projects.length === 0) return 'no projects connected — run `mod8 connect add <slug>` inside a repo\n';
+  const teamLine = r.team ? (r.team.sent ? 'model team → Models page on mod8.ai (counts only)\n' : `model team not sent: ${r.team.error}\n`) : '';
+  if (r.projects.length === 0) return 'no projects connected — run `mod8 connect add <slug>` inside a repo\n' + teamLine;
   out.push(`${'project'.padEnd(14)} ${'cards up'.padEnd(9)} ${'waiting'.padEnd(8)} decisions applied`);
   for (const p of r.projects) {
     const dec = p.decisions.length === 0
@@ -278,5 +291,6 @@ export function renderSync(r: SyncResult): string {
   if (r.dryRun) out.push(`dry run — nothing sent to ${r.apiBase}`);
   else out.push(`synced ${r.projects.length} project${r.projects.length === 1 ? '' : 's'} → ${r.apiBase}` +
     (r.decisionsApplied + r.decisionsFailed > 0 ? ` · web decisions: ${r.decisionsApplied} applied, ${r.decisionsFailed} failed` : ' · no web decisions waiting'));
+  if (teamLine) out.push(teamLine.trimEnd());
   return out.join('\n') + '\n';
 }

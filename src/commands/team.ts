@@ -31,6 +31,8 @@ import { addExample, adminDecide, decideExample, forgetProject, listExamples, sc
 import { addSpecialist, getSpecialist, listSpecialists, specialistLine, startStubServer, TEST_LAB_ESTIMATE, validateSpecialist } from '../team/specialist.js';
 import { cardIdea, loadIdeas, refreshIdeas, setIdeaState } from '../team/improve.js';
 import { renderTeamView, resolveMember, teamView } from '../team/view.js';
+import { consentFor, consentScreen, getLearning, learnFromRepo, NoConsentError, renderLearn, setConsent, setSources } from '../team/learning.js';
+import { createInterface } from 'node:readline/promises';
 import { checkTestsJob, createWorktree, removeWorktree } from '../team/checks.js';
 import { probeTests } from '../team/probe.js';
 import { parseMember } from '../team/members.js';
@@ -56,6 +58,9 @@ export interface TeamOpts {
   model?: string;
   product?: string;
   baseline?: string;
+  since?: string;
+  max?: string;
+  sources?: string;
 }
 
 const JOBS = ['plan', 'code', 'tests', 'review'];
@@ -78,6 +83,58 @@ export async function teamCommand(action: string | undefined, args: string[], op
       case 'show': {
         const v = await teamView();
         return opts.json ? json(v) : say(renderTeamView(v));
+      }
+      case 'learning': {
+        // mod8 team learning               → show the permission screen, ask (when typed in a terminal)
+        // mod8 team learning on|off [--scope personal|company]
+        // mod8 team learning sources mod8,claude-code
+        const [val] = args;
+        const scope = (opts.scope ?? 'personal') as Scope;
+        if (scope !== 'personal' && scope !== 'company') return fail('--scope personal | company');
+        if (val === 'sources') {
+          const list = (args[1] ?? opts.sources ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+          const bad = list.filter((x) => x !== 'mod8' && x !== 'claude-code' && x !== 'none');
+          if (!list.length || bad.length) return fail('usage: mod8 team learning sources mod8,claude-code  (or none)');
+          const l = await setSources({ mod8: list.includes('mod8'), claudeCode: list.includes('claude-code') });
+          return say(`learning sources: mod8 work log ${l.sources.mod8 ? 'on' : 'off'} · Claude Code requests ${l.sources.claudeCode ? 'on' : 'off'}`);
+        }
+        if (val === 'on' || val === 'off') {
+          const l = await setConsent(scope, val);
+          return say(`${scope} learning: ${consentFor(l, scope)}${val === 'on' ? `\nnext: mod8 team learn${scope === 'company' ? ' --scope company' : ''}   (inside a repo)` : ''}`);
+        }
+        if (val) return fail('usage: mod8 team learning [on|off] [--scope personal|company]');
+        const l = await getLearning();
+        const t = await loadTeam();
+        if (opts.json) return json({ personal: consentFor(l, 'personal'), company: consentFor(l, 'company'), sources: l.sources });
+        say(consentScreen(scope, l, t.company));
+        say('');
+        const w = (c: string) => (c === 'unset' ? 'not asked yet' : c);
+        say(`Right now: personal ${w(consentFor(l, 'personal'))} · company ${w(consentFor(l, 'company'))}`);
+        if (!process.stdin.isTTY) return say(`Answer with: mod8 team learning on --scope ${scope}   (or off)`);
+        const rl = createInterface({ input: process.stdin, output: process.stdout });
+        const ans = (await rl.question(`\nLet mod8 learn from ${scope} work? [y/N] `)).trim().toLowerCase();
+        rl.close();
+        const yes = ans === 'y' || ans === 'yes';
+        if (scope === 'company' && yes && !t.company) return fail('no company set: run `mod8 team company <name>` first');
+        await setConsent(scope, yes ? 'on' : 'off');
+        return say(yes ? `${scope} learning: on. Next, inside a repo: mod8 team learn${scope === 'company' ? ' --scope company' : ''}` : `${scope} learning: off. Nothing will be read.`);
+      }
+      case 'learn': {
+        const root = here(opts);
+        if (!root) return fail('not inside a git repo (or pass --repo <path>)');
+        const scope = (opts.scope ?? 'personal') as Scope;
+        if (scope !== 'personal' && scope !== 'company') return fail('--scope personal | company');
+        const days = opts.since ? Number(String(opts.since).replace(/d$/, '')) : 30;
+        if (!(days > 0)) return fail('--since <days>, e.g. --since 30');
+        const max = opts.max ? Number(opts.max) : 20;
+        if (!(max > 0)) return fail('--max <n>');
+        try {
+          const r = await learnFromRepo({ root, scope, sinceMs: Date.now() - days * 24 * 3600 * 1000, max });
+          return opts.json ? json(r) : say(renderLearn(r));
+        } catch (err) {
+          if (err instanceof NoConsentError) return fail(err.message);
+          throw err;
+        }
       }
       case 'pin':
       case 'unpin': {

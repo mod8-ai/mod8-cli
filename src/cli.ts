@@ -670,7 +670,7 @@ program
 // routing experiment, approved examples, private specialists, ideas.
 program
   .command('team [action] [args...]')
-  .description('your model team: show | pin | tasks | experiment | experiments | examples | forget | specialist | ideas')
+  .description('your model team: show | learning | learn | pin | tasks | experiment | experiments | examples | forget | specialist | ideas')
   .option('--json', 'machine-readable output')
   .option('--mock', 'experiment: free simulation with mock members')
   .option('--dry-run', 'experiment: print the calls and the price, send nothing')
@@ -691,6 +691,8 @@ program
   .option('--model <name>', 'specialist add: model name')
   .option('--baseline <member>', 'specialist validate: member to compare with')
   .option('--product <slug>', 'ideas card: product whose /approvals gets the card')
+  .option('--since <days>', 'learn: how far back to look (default 30)')
+  .option('--max <n>', 'learn: most new examples in one run (default 20)')
   .action(async (action: string | undefined, args: string[] = [], opts: TeamOpts) => {
     await teamCommand(action, args, opts);
   });

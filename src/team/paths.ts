@@ -51,6 +51,8 @@ export interface TeamConfig {
   blockedRepos: string[];
   /** Developer default member (the fallback). */
   defaultMember?: string;
+  /** Permission to learn from kept work, per scope (see team/learning.ts). */
+  learning?: { personal?: 'on' | 'off'; company?: 'on' | 'off'; sources?: { mod8?: boolean; claudeCode?: boolean }; decidedAt?: number };
 }
 
 export const DEFAULT_TEAM: TeamConfig = { pins: {}, role: 'member', qualityBar: 0.6, blockedRepos: [] };

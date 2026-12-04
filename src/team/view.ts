@@ -15,6 +15,7 @@ import { getConfig } from '../storage/config.js';
 import { listProviders } from '../storage/providers.js';
 import { readAll, type CheckRow, type JobKind } from '../storage/turnLedger.js';
 import { listExamples } from './examples.js';
+import { consentFor, getLearning, keptTotals, type Consent } from './learning.js';
 import { listExperiments } from './experiment.js';
 import { loadIdeas, type Idea } from './improve.js';
 import { loadTeam } from './paths.js';
@@ -34,6 +35,7 @@ export interface TeamView {
   experiments: Array<{ id: string; simulated: boolean; verdict: string; finishedAt: number; arms: Array<{ arm: string; passed: number; jobs: number; costUsd: number }> }>;
   specialists: Array<Pick<SpecialistConfig, 'name' | 'model' | 'status' | 'enabledFor'> & { verdict?: string; simulated?: boolean }>;
   ideas: Idea[];
+  learning: { personal: Consent; company: Consent };
 }
 
 export async function memberIds(): Promise<{ ids: string[]; defaultMember: string }> {
@@ -67,7 +69,7 @@ export async function resolveMember(input: string): Promise<{ id: string } | { e
 }
 
 export async function teamView(): Promise<TeamView> {
-  const [team, rows, exps, specs, ideas, pending, awaiting] = await Promise.all([
+  const [team, rows, exps, specs, ideas, pending, awaiting, learn] = await Promise.all([
     loadTeam(),
     readAll(),
     listExperiments(),
@@ -75,6 +77,7 @@ export async function teamView(): Promise<TeamView> {
     loadIdeas(),
     listExamples({ state: 'pending' }),
     listExamples({ state: 'awaiting-admin' }),
+    getLearning(),
   ]);
   const { ids, defaultMember } = await memberIds();
   const checks = rows.filter((r): r is CheckRow => r.kind === 'check');
@@ -109,11 +112,15 @@ export async function teamView(): Promise<TeamView> {
     })),
     specialists: specs.map((s) => ({ name: s.name, model: s.model, status: s.status, enabledFor: s.enabledFor, verdict: s.validation?.verdict, simulated: s.validation?.simulated })),
     ideas: ideas.filter((i) => i.state !== 'dismissed'),
+    learning: { personal: consentFor(learn, 'personal'), company: consentFor(learn, 'company') },
   };
 }
 
 export function renderTeamView(v: TeamView): string {
   const L: string[] = [];
+  const lw = (c: Consent) => (c === 'on' ? 'on' : c === 'off' ? 'off' : 'not asked yet');
+  L.push(`Learning from your kept work: personal ${lw(v.learning.personal)} · company ${lw(v.learning.company)}${v.learning.personal === 'unset' ? '   (see what it reads: mod8 team learning)' : ''}`);
+  L.push('');
   L.push('Who does what');
   for (const j of v.jobs) L.push(`  ${j.reason}`);
   L.push(`  default ${v.defaultMember} · quality bar ${v.qualityBar} · pin with: mod8 team pin <job> <member>`);
@@ -139,4 +146,38 @@ export function renderTeamView(v: TeamView): string {
   if (!live.length) L.push('  none right now');
   for (const i of live.slice(0, 5)) L.push(`  [${i.area}] ${i.title}\n    ${i.why}`);
   return L.join('\n');
+}
+
+// ── what mod8.ai gets (names and counts only, never code or prompts) ─
+
+export interface TeamSummary {
+  v: 1;
+  syncedAt: number;
+  defaultMember: string;
+  qualityBar: number;
+  learning: { personal: Consent; company: Consent; sources: { mod8: boolean; claudeCode: boolean } };
+  jobs: Array<Pick<Decision, 'jobKind' | 'member' | 'fallback' | 'reason' | 'basis'>>;
+  members: TeamView['members'];
+  kept: Awaited<ReturnType<typeof keptTotals>>;
+  examples: { pending: number; learn: number; private: number; awaitingAdmin: number };
+  experiments: TeamView['experiments'];
+  specialists: Array<{ name: string; model: string; status: string; enabledFor: string[]; verdict?: string; simulated?: boolean }>;
+}
+
+export async function teamSummary(now = Date.now()): Promise<TeamSummary> {
+  const [v, l, kept, all] = await Promise.all([teamView(), getLearning(), keptTotals(), listExamples()]);
+  const count = (s: string) => all.filter((e) => e.state === s).length;
+  return {
+    v: 1,
+    syncedAt: now,
+    defaultMember: v.defaultMember,
+    qualityBar: v.qualityBar,
+    learning: { personal: consentFor(l, 'personal'), company: consentFor(l, 'company'), sources: l.sources },
+    jobs: v.jobs.map((j) => ({ jobKind: j.jobKind, member: j.member, fallback: j.fallback, reason: j.reason, basis: j.basis })),
+    members: v.members,
+    kept,
+    examples: { pending: count('pending'), learn: count('learn'), private: count('private'), awaitingAdmin: count('awaiting-admin') },
+    experiments: v.experiments,
+    specialists: v.specialists.map((s) => ({ name: s.name, model: s.model, status: s.status, enabledFor: [...s.enabledFor], verdict: s.verdict, simulated: s.simulated })),
+  };
 }
