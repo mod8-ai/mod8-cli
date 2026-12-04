@@ -49,6 +49,7 @@ import { devResolve } from './commands/devResolve.js';
 import { devProjectInfo } from './commands/devProjectInfo.js';
 import { devRoutingPrefs } from './commands/devRoutingPrefs.js';
 import { devLedger } from './commands/devLedger.js';
+import { teamCommand, type TeamOpts } from './commands/team.js';
 import { devWorkAsk } from './commands/devWorkAsk.js';
 import { devSimulate } from './commands/devSimulate.js';
 import { devHostSystem } from './commands/devHostSystem.js';
@@ -660,9 +661,45 @@ program
 // Dev endpoint: drive the turn ledger (one row per work turn).
 program
   .command('dev:ledger <action> [args...]')
-  .description('debug only — drive the turn ledger (classify / turn / recommend / override / recent / summary / why)')
+  .description('debug only — drive the turn ledger (classify / turn / recommend / override / check / recent / summary / why)')
   .action(async (action: string, args: string[] = []) => {
     await devLedger(action, args);
+  });
+
+// The model team: who does what, benchmark jobs from this repo, the
+// routing experiment, approved examples, private specialists, ideas.
+program
+  .command('team [action] [args...]')
+  .description('your model team: show | pin | tasks | experiment | experiments | examples | forget | specialist | ideas')
+  .option('--json', 'machine-readable output')
+  .option('--mock', 'experiment: free simulation with mock members')
+  .option('--dry-run', 'experiment: print the calls and the price, send nothing')
+  .option('--real', 'experiment: real members (needs --spend-cap)')
+  .option('--spend-cap <usd>', 'stop before spending more than this')
+  .option('--per-kind <n>', 'unseen tasks per job kind')
+  .option('--calib <n>', 'seen (calibration) tasks per job kind')
+  .option('--members <ids>', 'comma-separated member ids')
+  .option('--default <member>', "the developer's default member (baseline)")
+  .option('--kinds <list>', 'tests,review')
+  .option('--seed <s>', 'simulation seed')
+  .option('--repo <path>', 'repo to use instead of the current folder')
+  .option('--scope <scope>', 'examples: personal | company')
+  .option('--kind <jobKind>', 'examples add: job kind')
+  .option('--prompt-file <path>', 'examples add: prompt text file')
+  .option('--answer-file <path>', 'examples add: answer text file')
+  .option('--endpoint <url>', 'specialist add: local OpenAI-compatible endpoint')
+  .option('--model <name>', 'specialist add: model name')
+  .option('--baseline <member>', 'specialist validate: member to compare with')
+  .option('--product <slug>', 'ideas card: product whose /approvals gets the card')
+  .action(async (action: string | undefined, args: string[] = [], opts: TeamOpts) => {
+    await teamCommand(action, args, opts);
+  });
+
+program
+  .command('forget <project>')
+  .description('remove every learning example taken from one project')
+  .action(async (project: string) => {
+    await teamCommand('forget', [project], {});
   });
 
 // Dev endpoint: one-shot through WORK-mode system prompt for the given

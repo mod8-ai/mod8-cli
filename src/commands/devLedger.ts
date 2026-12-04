@@ -10,6 +10,8 @@
  *                                → append a turn row (source dev).
  *   recommend <topic> <provider> → append a recommend row.
  *   override <topic> <from> <to> → append an override row.
+ *   check <jobKind> <member> <1|0> [costUsd] [durationMs]
+ *                                → append a checked-job row (router evidence).
  *   recent [n]                   → print the newest n rows as JSON lines.
  *   summary                      → print per-job-kind totals as JSON.
  *   why                          → print what /why shows (rows only).
@@ -86,6 +88,14 @@ export async function devLedger(action: string, args: string[]): Promise<void> {
     const [topic, from, to] = args;
     if (!topic || !from || !to) return fail('usage: dev:ledger override <topic> <from> <to>');
     await appendRow({ kind: 'override', ts: Date.now(), topic, provider: to, overrideOf: from });
+    out((await readRecent(1))[0]);
+    return;
+  }
+  if (action === 'check') {
+    const [jobKind, member, passed, cost = '0', ms = '1000'] = args;
+    if (!jobKind || !member || (passed !== '1' && passed !== '0')) return fail('usage: dev:ledger check <jobKind> <member> <1|0> [costUsd] [durationMs]');
+    if (!JOB_KINDS.includes(jobKind as JobKind)) return fail(`unknown job kind: ${jobKind}`);
+    await appendRow({ kind: 'check', ts: Date.now(), jobKind: jobKind as JobKind, member, passed: passed === '1', costUsd: Number(cost), durationMs: Number(ms), taskId: 'dev', source: 'dev' });
     out((await readRecent(1))[0]);
     return;
   }

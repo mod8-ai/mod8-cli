@@ -83,7 +83,23 @@ export interface OverrideRow {
   overrideOf: string;
 }
 
-export type LedgerRow = TurnRow | RecommendRow | OverrideRow;
+/** A mechanically checked job (tests ran / review named the fixed line).
+ *  Written by real experiment runs, never by simulations.  This is the
+ *  evidence the learned router reads. */
+export interface CheckRow {
+  v: number;
+  kind: 'check';
+  ts: number;
+  jobKind: JobKind;
+  member: string;
+  passed: boolean;
+  costUsd: number;
+  durationMs: number;
+  taskId: string;
+  source: 'experiment' | 'chat' | 'dev';
+}
+
+export type LedgerRow = TurnRow | RecommendRow | OverrideRow | CheckRow;
 
 /** Resolved at call time so tests (and the verify sandbox) can point
  *  MOD8_CONFIG_DIR somewhere else per process. */
@@ -100,7 +116,8 @@ function rotatedPath(): string {
 type NewRow =
   | Omit<TurnRow, 'v'>
   | Omit<RecommendRow, 'v'>
-  | Omit<OverrideRow, 'v'>;
+  | Omit<OverrideRow, 'v'>
+  | Omit<CheckRow, 'v'>;
 
 export async function appendRow(row: NewRow): Promise<void> {
   try {
@@ -237,6 +254,9 @@ export function formatRow(r: LedgerRow, now = Date.now()): string {
   if (r.kind === 'recommend') {
     const tag = r.personalized ? 'your usual pick' : 'mod8 default';
     return `  ${when}  recommend  ${r.jobKind}/${r.topic}  →  ${r.recommended}  (${tag})\n    ${r.reason}`;
+  }
+  if (r.kind === 'check') {
+    return `  ${when}  check      ${r.jobKind}  ${r.member}  ${r.passed ? 'passed' : 'failed'}  $${r.costUsd.toFixed(4)}  ${r.taskId}`;
   }
   if (r.kind === 'override') {
     return `  ${when}  override   ${r.topic}  ${r.overrideOf} → ${r.provider}  (your call)`;
