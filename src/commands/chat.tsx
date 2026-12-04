@@ -85,6 +85,8 @@ import {
   isHelpCommand,
   isModeCommand,
   isWhyCommand,
+  isTeamCommand,
+  parseLearnCommand,
   isDiagnoseCommand,
   isBalanceCommand,
   isApprovalsCommand,
@@ -109,6 +111,9 @@ import {
   summarizeByJobKind,
 } from '../storage/turnLedger.js';
 import { readRecentCrashes, CRASH_LOG_PATH } from '../storage/crashLog.js';
+import { renderTeamView, teamView } from '../team/view.js';
+import { addExample, BlockedRepoError, lastTurnPair } from '../team/examples.js';
+import { repoRoot } from '../team/paths.js';
 import {
   getBalance,
   openTopupCheckout,
@@ -458,6 +463,8 @@ function renderHelpBlock(): string {
   section('providers & routing');
   item('/providers', 'list configured providers + keys');
   item('/why', 'recent routing decisions + why mod8 picked them');
+  item('/team', 'your model team: who does what job, and why');
+  item('/learn [company]', 'save the last answer as an example (pending until you decide)');
   item('/balance', 'proxy credit balance (requires mod8 login)');
   item('/topup [<amount>]', 'buy mod8 credits via Stripe (default $50)');
   item('"use <provider>"', 'route to a provider ("use deepseek", "ask grok")');
@@ -1582,6 +1589,41 @@ export function App({
         kind: 'info',
         text: renderHelpBlock(),
       });
+      return;
+    }
+
+    if (isTeamCommand(value)) {
+      try {
+        append({ kind: 'info', text: renderTeamView(await teamView()) });
+      } catch (err) {
+        append({ kind: 'error', text: `/team: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
+    const learnScope = parseLearnCommand(value);
+    if (learnScope) {
+      const pair = lastTurnPair(transcript);
+      const root = repoRoot(process.cwd());
+      if (!pair) {
+        append({ kind: 'info', text: '/learn: there is no finished answer yet. Ask something first, then /learn saves that answer.' });
+        return;
+      }
+      if (!root) {
+        append({ kind: 'info', text: '/learn: examples are kept per project, so run mod8 inside a git repo.' });
+        return;
+      }
+      try {
+        const ex = await addExample({ root, scope: learnScope, jobKind: classifyJobKind(pair.prompt), prompt: pair.prompt, answer: pair.answer });
+        append({
+          kind: 'info',
+          text:
+            `/learn: saved as pending (${ex.scope}, ${ex.jobKind})${ex.redactions ? `, ${ex.redactions} secret-looking value${ex.redactions === 1 ? '' : 's'} removed` : ''}.\n` +
+            `  Nothing learns from it until you decide: mod8 team examples learn|private|discard ${ex.id}`,
+        });
+      } catch (err) {
+        append({ kind: err instanceof BlockedRepoError ? 'info' : 'error', text: `/learn: ${err instanceof Error ? err.message : String(err)}` });
+      }
       return;
     }
 

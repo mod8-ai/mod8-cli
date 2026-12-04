@@ -19,7 +19,7 @@ import { listExperiments } from './experiment.js';
 import { loadIdeas, type Idea } from './improve.js';
 import { loadTeam } from './paths.js';
 import { route, type Decision, type Evidence } from './router.js';
-import { listSpecialists, type SpecialistConfig } from './specialist.js';
+import { listSpecialists, specialistLine, type SpecialistConfig } from './specialist.js';
 
 export const TEAM_JOB_KINDS: JobKind[] = ['plan', 'code', 'tests', 'review'];
 
@@ -32,7 +32,7 @@ export interface TeamView {
   pins: Record<string, string>;
   waiting: { examples: number; awaitingAdmin: number; ideas: number };
   experiments: Array<{ id: string; simulated: boolean; verdict: string; finishedAt: number; arms: Array<{ arm: string; passed: number; jobs: number; costUsd: number }> }>;
-  specialists: Array<Pick<SpecialistConfig, 'name' | 'model' | 'status' | 'enabledFor'> & { verdict?: string }>;
+  specialists: Array<Pick<SpecialistConfig, 'name' | 'model' | 'status' | 'enabledFor'> & { verdict?: string; simulated?: boolean }>;
   ideas: Idea[];
 }
 
@@ -43,6 +43,27 @@ export async function memberIds(): Promise<{ ids: string[]; defaultMember: strin
   ids.push('local/probe');
   const dflt = team.defaultMember ?? (cfg.default && provs[cfg.default] ? `${cfg.default}/${provs[cfg.default]!.defaultModel}` : ids[0]!);
   return { ids, defaultMember: dflt };
+}
+
+/** Turn what the developer typed into a known member id, or say why not.
+ *  Accepts an exact member id, "<provider>/<any model>" for a provider that
+ *  is set up, or a bare provider id ("deepseek" → its default model). */
+export function matchMember(
+  input: string,
+  ids: string[],
+  providers: Record<string, { defaultModel: string }>,
+): { id: string } | { error: string } {
+  const v = input.trim();
+  if (ids.includes(v)) return { id: v };
+  const [p, ...rest] = v.split('/');
+  const model = rest.join('/');
+  if (p && providers[p]) return { id: model ? `${p}/${model}` : `${p}/${providers[p]!.defaultModel}` };
+  return { error: `unknown member "${v}". Known: ${ids.join(', ')}${Object.keys(providers).length ? ` (or <provider>/<model> for ${Object.keys(providers).join(', ')})` : ''}` };
+}
+
+export async function resolveMember(input: string): Promise<{ id: string } | { error: string }> {
+  const [{ ids }, provs] = await Promise.all([memberIds(), listProviders()]);
+  return matchMember(input, ids, provs);
 }
 
 export async function teamView(): Promise<TeamView> {
@@ -86,7 +107,7 @@ export async function teamView(): Promise<TeamView> {
       finishedAt: e.finishedAt,
       arms: e.arms.map((a) => ({ arm: a.arm, passed: a.passed, jobs: a.jobs, costUsd: a.costUsd })),
     })),
-    specialists: specs.map((s) => ({ name: s.name, model: s.model, status: s.status, enabledFor: s.enabledFor, verdict: s.validation?.verdict })),
+    specialists: specs.map((s) => ({ name: s.name, model: s.model, status: s.status, enabledFor: s.enabledFor, verdict: s.validation?.verdict, simulated: s.validation?.simulated })),
     ideas: ideas.filter((i) => i.state !== 'dismissed'),
   };
 }
@@ -110,7 +131,7 @@ export function renderTeamView(v: TeamView): string {
   if (v.specialists.length) {
     L.push('');
     L.push('Private specialists');
-    for (const s of v.specialists) L.push(`  ${s.name} (${s.model})  ${s.status}${s.enabledFor.length ? ` for ${s.enabledFor.join(' + ')}` : ''}${s.verdict ? ` · ${s.verdict}` : ''}`);
+    for (const s of v.specialists) L.push(`  ${specialistLine(s)}`);
   }
   L.push('');
   L.push('Ideas for mod8');

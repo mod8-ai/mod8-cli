@@ -86,6 +86,38 @@ export class BlockedRepoError extends Error {
   }
 }
 
+/** The last finished turn in a chat transcript: the newest assistant
+ *  answer (not stopped halfway) and the user message just before it. */
+export function lastTurnPair(items: ReadonlyArray<{ kind: string; text?: string; aborted?: boolean }>): { prompt: string; answer: string } | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const a = items[i]!;
+    if (a.kind !== 'assistant') continue;
+    if (a.aborted || !a.text?.trim()) return null;
+    for (let j = i - 1; j >= 0; j--) {
+      const u = items[j]!;
+      if (u.kind === 'user') return u.text?.trim() ? { prompt: u.text, answer: a.text } : null;
+    }
+    return null;
+  }
+  return null;
+}
+
+/** Scrub FIRST, then check what will actually be stored.  Removing a
+ *  secret-looking value can change what a test asserts, so the raw answer
+ *  passing proves nothing about the stored one. */
+export async function scrubThenCheck(
+  raw: string,
+  check: (text: string) => Promise<{ passed: boolean; detail: string }>,
+): Promise<{ ok: true; text: string; redactions: number; detail: string } | { ok: false; why: string }> {
+  const s = scrub(raw);
+  const chk = await check(s.text);
+  if (chk.passed) return { ok: true, text: s.text, redactions: s.redactions, detail: chk.detail };
+  if (s.redactions > 0) {
+    return { ok: false, why: `removing ${s.redactions} secret-looking value${s.redactions === 1 ? '' : 's'} changed the answer and it no longer passes (${chk.detail})` };
+  }
+  return { ok: false, why: `the answer did not pass (${chk.detail})` };
+}
+
 export async function addExample(input: {
   root: string;
   scope: Scope;
@@ -93,6 +125,8 @@ export async function addExample(input: {
   prompt: string;
   answer: string;
   taskId?: string;
+  /** Secrets already removed before the caller checked the answer. */
+  preRedactions?: number;
 }): Promise<Example> {
   if ((await isBlockedRepo(input.root)).blocked) throw new BlockedRepoError(input.root);
   const p = scrub(input.prompt);
@@ -107,7 +141,7 @@ export async function addExample(input: {
     jobKind: input.jobKind,
     prompt: p.text,
     answer: a.text,
-    redactions: p.redactions + a.redactions,
+    redactions: (input.preRedactions ?? 0) + p.redactions + a.redactions,
     taskId: input.taskId,
     createdAt: Date.now(),
   };

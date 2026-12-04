@@ -562,6 +562,20 @@ export function isWhyCommand(input: string): boolean {
   return /^\s*\/why\s*$/i.test(input);
 }
 
+/** True when the input is exactly `/team`: the model team view (same as
+ *  `mod8 team`). */
+export function isTeamCommand(input: string): boolean {
+  return /^\s*\/team\s*$/i.test(input);
+}
+
+/** `/learn` or `/learn company`: save the last turn as a pending example.
+ *  Returns the scope, or null when the input is not /learn. */
+export function parseLearnCommand(input: string): 'personal' | 'company' | null {
+  const m = /^\s*\/learn(?:\s+(personal|company))?\s*$/i.exec(input);
+  if (!m) return null;
+  return (m[1]?.toLowerCase() as 'personal' | 'company' | undefined) ?? 'personal';
+}
+
 /** True when the input is exactly `/diagnose` — prints node/mod8
  *  versions, OS, auth status, last 5 crashes, redacted config.  Used
  *  for remote support without making the user share keys. */

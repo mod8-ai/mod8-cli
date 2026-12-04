@@ -27,10 +27,10 @@ import { join, resolve } from 'node:path';
 import { buildTaskSet, estimateCost, loadTaskSet, type TaskKind } from '../team/tasks.js';
 import { dryRun, listExperiments, renderExperiment, runExperiment } from '../team/experiment.js';
 import { loadTeam, repoRoot, saveTeam } from '../team/paths.js';
-import { addExample, adminDecide, decideExample, forgetProject, listExamples, type Scope } from '../team/examples.js';
-import { addSpecialist, getSpecialist, listSpecialists, startStubServer, TEST_LAB_ESTIMATE, validateSpecialist } from '../team/specialist.js';
+import { addExample, adminDecide, decideExample, forgetProject, listExamples, scrubThenCheck, type Scope } from '../team/examples.js';
+import { addSpecialist, getSpecialist, listSpecialists, specialistLine, startStubServer, TEST_LAB_ESTIMATE, validateSpecialist } from '../team/specialist.js';
 import { cardIdea, loadIdeas, refreshIdeas, setIdeaState } from '../team/improve.js';
-import { renderTeamView, teamView } from '../team/view.js';
+import { renderTeamView, resolveMember, teamView } from '../team/view.js';
 import { checkTestsJob, createWorktree, removeWorktree } from '../team/checks.js';
 import { probeTests } from '../team/probe.js';
 import { parseMember } from '../team/members.js';
@@ -86,10 +86,16 @@ export async function teamCommand(action: string | undefined, args: string[], op
         const t = await loadTeam();
         if (a === 'pin') {
           if (!member) return fail('usage: mod8 team pin <job> <member>  (e.g. anthropic/claude-sonnet-4-6)');
-          t.pins[job] = member;
-        } else delete t.pins[job];
+          const m = await resolveMember(member);
+          if ('error' in m) return fail(m.error);
+          if (m.id === 'local/probe' && job !== 'tests') return fail('local/probe only writes tests: it cannot take ' + job + ' jobs');
+          t.pins[job] = m.id;
+          await saveTeam(t);
+          return say(`${job} → ${m.id} (pinned)`);
+        }
+        delete t.pins[job];
         await saveTeam(t);
-        return say(a === 'pin' ? `${job} → ${member} (pinned)` : `${job}: pin removed`);
+        return say(`${job}: pin removed`);
       }
       case 'default':
       case 'bar':
@@ -98,7 +104,11 @@ export async function teamCommand(action: string | undefined, args: string[], op
         const [val] = args;
         const t = await loadTeam();
         if (!val) return fail(`usage: mod8 team ${a} <value>`);
-        if (a === 'default') t.defaultMember = val;
+        if (a === 'default') {
+          const m = await resolveMember(val);
+          if ('error' in m) return fail(m.error);
+          t.defaultMember = m.id;
+        }
         if (a === 'bar') {
           const n = Number(val);
           if (!(n >= 0 && n <= 1)) return fail('bar must be between 0 and 1');
@@ -257,11 +267,14 @@ async function examples(args: string[], opts: TeamOpts): Promise<void> {
     const wt = createWorktree(root, parent, 'ex');
     try {
       const p = probeTests(wt, task);
-      const chk = await checkTestsJob(wt, task, p.code);
-      if (!chk.passed) return fail(`not saved: the local test writer's answer did not pass (${chk.detail})`);
+      const raw = await checkTestsJob(wt, task, p.code);
+      if (!raw.passed) return fail(`not saved: the local test writer's answer did not pass (${raw.detail})`);
+      // check the version that will be stored (after secrets are removed)
+      const chk = await scrubThenCheck(p.code, (text) => checkTestsJob(wt, task, text));
+      if (!chk.ok) return fail(`not saved: ${chk.why}`);
       const { promptFor } = await import('../team/tasks.js');
-      const e = await addExample({ root, scope, jobKind: 'tests', prompt: promptFor(task), answer: p.code, taskId: task.id });
-      return opts.json ? json(e) : say(`checked (${chk.detail}) and saved as pending:\n${showExample(e)}\n\nNow: mod8 team examples learn|private|discard ${e.id}`);
+      const e = await addExample({ root, scope, jobKind: 'tests', prompt: promptFor(task), answer: chk.text, taskId: task.id, preRedactions: chk.redactions });
+      return opts.json ? json(e) : say(`checked as stored (${chk.detail}) and saved as pending:\n${showExample(e)}\n\nNow: mod8 team examples learn|private|discard ${e.id}`);
     } finally {
       removeWorktree(wt);
       rmSync(parent, { recursive: true, force: true });
@@ -302,7 +315,7 @@ async function specialist(args: string[], opts: TeamOpts): Promise<void> {
     const all = await listSpecialists();
     if (opts.json) return json(all);
     if (!all.length) return say('no specialists. Try the free simulation: mod8 team specialist simulate');
-    return say(all.map((s) => `${s.name}  ${s.status}${s.enabledFor.length ? ` for ${s.enabledFor.join(' + ')}` : ''}  ${s.endpoint}  ${s.model}${s.validation ? `\n  ${s.validation.simulated ? '[simulated] ' : ''}${s.validation.verdict}` : ''}`).join('\n'));
+    return say(all.map((s) => `${specialistLine({ ...s, verdict: s.validation?.verdict, simulated: s.validation?.simulated })}\n  ${s.endpoint}`).join('\n'));
   }
   if (sub === 'cost') {
     const e = TEST_LAB_ESTIMATE;
@@ -327,7 +340,7 @@ async function specialist(args: string[], opts: TeamOpts): Promise<void> {
       const v = await validateSpecialist('sim', root, { perKind: opts.perKind ? Number(opts.perKind) : undefined, simulated: true, log: (s) => process.stderr.write(s + '\n') });
       const c = (await getSpecialist('sim'))!;
       // the stub dies with this process: leave the record, but never routable
-      c.status = 'refused';
+      c.status = 'simulation';
       c.enabledFor = [];
       const { writeJson, teamDir } = await import('../team/paths.js');
       await writeJson(teamDir('specialists', 'sim.json'), c);

@@ -37,10 +37,41 @@ export interface SpecialistConfig {
   endpoint: string; // http://127.0.0.1:PORT/v1
   model: string;
   createdAt: number;
-  status: 'draft' | 'validated' | 'refused';
+  /**
+   *   draft          added, never validated
+   *   validated      passed validation: routable for enabledFor
+   *   not-validated  validation ran cleanly but it scored below the baseline
+   *   refused        validation found a leak or an external call
+   *   simulation     the `specialist simulate` stub: never routable
+   */
+  status: SpecialistStatus;
   /** Job kinds it may take on real work (set by validation). */
   enabledFor: Array<'tests' | 'review'>;
   validation?: Validation;
+}
+
+export type SpecialistStatus = 'draft' | 'validated' | 'not-validated' | 'refused' | 'simulation';
+
+/** Status follows the validation result, so the two can never disagree. */
+export function statusFor(r: { leaks: number; externalCalls: number; enabled: number }): SpecialistStatus {
+  if (r.leaks > 0 || r.externalCalls > 0) return 'refused';
+  return r.enabled > 0 ? 'validated' : 'not-validated';
+}
+
+/** One line for a specialist: status in words, then the last validation. */
+export function specialistLine(s: { name: string; model: string; status: SpecialistStatus; enabledFor: string[]; verdict?: string; simulated?: boolean }): string {
+  const state =
+    s.status === 'simulation'
+      ? 'simulation only, never used for real work'
+      : s.status === 'validated'
+        ? `in use for ${s.enabledFor.join(' + ')}`
+        : s.status === 'not-validated'
+          ? 'kept off (below the baseline)'
+          : s.status === 'refused'
+            ? 'refused (leak or external call)'
+            : 'not validated yet';
+  const last = s.verdict ? ` · last check${s.simulated || s.status === 'simulation' ? ' (simulated)' : ''}: ${s.verdict}` : '';
+  return `${s.name} (${s.model})  ${state}${last}`;
 }
 
 export interface Validation {
@@ -360,7 +391,7 @@ export async function validateSpecialist(
   };
   cfg.validation = v;
   cfg.enabledFor = leaks.length || guard.external ? [] : enabled;
-  cfg.status = cfg.enabledFor.length ? 'validated' : 'refused';
+  cfg.status = statusFor({ leaks: leaks.length, externalCalls: guard.external, enabled: cfg.enabledFor.length });
   await writeJson(specPath(name), cfg);
   return v;
 }

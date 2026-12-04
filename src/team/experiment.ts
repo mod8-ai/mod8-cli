@@ -96,7 +96,12 @@ export interface ExperimentResult {
   jobs: JobRecord[];
   arms: ArmSummary[];
   verdict: string;
+  /** Real money sent to providers.  Always 0 for a mock run. */
   spentUsd: number;
+  /** Mock runs only: what the same tokens would cost at list price.  Never counts against --spend-cap. */
+  simulatedCostUsd?: number;
+  /** Job kinds with too few unseen jobs to judge (fewer than MIN_UNSEEN_PER_KIND). */
+  thinKinds?: string[];
   externalCalls: number;
   stoppedAtCap: boolean;
 }
@@ -267,7 +272,8 @@ export async function runExperiment(opts: ExperimentOptions, log: (s: string) =>
     return w;
   };
   const jobs: JobRecord[] = [];
-  let spent = 0;
+  let spent = 0; // real money only
+  let simulated = 0; // mock runs: list-price value of the invented tokens
   let externalCalls = 0;
   let stoppedAtCap = false;
   const cache = new Map<string, Omit<JobRecord, 'arm' | 'reason' | 'reasonHonest' | 'reasonCheck' | 'fallbackFired' | 'fallbackMember'>>();
@@ -276,14 +282,15 @@ export async function runExperiment(opts: ExperimentOptions, log: (s: string) =>
     const key = `${member.id}|${task.id}`;
     const hit = cache.get(key);
     if (hit) return { ...hit, reused: true };
-    if (opts.spendCapUsd !== undefined && spent >= opts.spendCapUsd) {
+    if (opts.mode === 'real' && opts.spendCapUsd !== undefined && spent >= opts.spendCapUsd) {
       stoppedAtCap = true;
       throw new Error('spend cap reached');
     }
     const wt = task.kind === 'tests' ? wtFor(wtName) : null;
     try {
       const r = await runJob(member, task, { wt, seed });
-      spent += r.costUsd;
+      if (member.kind === 'mock') simulated += r.costUsd;
+      else spent += r.costUsd;
       if (r.external) externalCalls++;
       const chk = task.kind === 'tests' ? await checkTestsJob(wt!, task, r.text) : checkReviewJob(task, r.text);
       const rec = {
@@ -382,6 +389,8 @@ export async function runExperiment(opts: ExperimentOptions, log: (s: string) =>
       arms,
       verdict: verdict(arms),
       spentUsd: spent,
+      simulatedCostUsd: opts.mode === 'mock' ? simulated : undefined,
+      thinKinds: thinKinds(unseen, kinds),
       externalCalls,
       stoppedAtCap,
     };
@@ -397,6 +406,13 @@ export async function runExperiment(opts: ExperimentOptions, log: (s: string) =>
     for (const w of wts.values()) removeWorktree(w);
     rmSync(parent, { recursive: true, force: true });
   }
+}
+
+/** Below this many unseen jobs a kind's score is mostly luck: say so. */
+export const MIN_UNSEEN_PER_KIND = 5;
+
+export function thinKinds(unseen: Task[], kinds: TaskKind[]): string[] {
+  return kinds.filter((k) => unseen.filter((t) => t.kind === k).length < MIN_UNSEEN_PER_KIND);
 }
 
 function summarize(arm: Arm, js: JobRecord[]): ArmSummary {
@@ -462,8 +478,12 @@ export function renderExperiment(r: ExperimentResult): string {
   const sample = r.jobs.find((j) => j.arm === 'learned' && j.reason);
   return [
     head,
-    `calibration on seen tasks: ${r.calibration.jobs} jobs, $${r.calibration.costUsd.toFixed(4)}   unseen tasks: ${r.tasks.unseen.length}   external calls: ${r.externalCalls}   spent: $${r.spentUsd.toFixed(4)}${r.stoppedAtCap ? '  (stopped at cap)' : ''}`,
+    `calibration on seen tasks: ${r.calibration.jobs} jobs, $${r.calibration.costUsd.toFixed(4)}   unseen tasks: ${r.tasks.unseen.length}   external calls: ${r.externalCalls}   spent: $${r.spentUsd.toFixed(4)}${r.simulatedCostUsd !== undefined ? ` (simulated cost $${r.simulatedCostUsd.toFixed(4)}, not charged)` : ''}${r.stoppedAtCap ? '  (stopped at cap)' : ''}`,
     ...(r.tasks.note ? [`  (${r.tasks.note})`] : []),
+    ...(r.thinKinds ?? []).map((k) => {
+      const n = r.jobs.filter((j) => j.arm === 'baseline' && j.kind === k).length;
+      return `  warning: only ${n} unseen ${k} job${n === 1 ? '' : 's'} (need ${MIN_UNSEEN_PER_KIND}+): the ${k} scores are mostly luck, not a verdict`;
+    }),
     ...rows,
     sample ? `  learned arm says, e.g.: ${sample.reason}` : '',
     `verdict: ${r.verdict}`,
