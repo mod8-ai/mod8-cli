@@ -33,9 +33,14 @@ import type { ProductContext } from './types.js';
 const DEFAULTS = {
   autonomy: 1 as const,
   budget: {
-    monthly_usd: 25,
-    per_tick_usd: 0.25,
-    per_phase_usd: 0.10,
+    monthly_usd: 50,
+    per_tick_usd: 1.5,
+    // MUST exceed the build phase's pre-flight estimate or the loop can never
+    // finish a tick.  runPhase.estimateCostUsd assumes 4k input and defaults
+    // runLlmToolsPhase to 8k output, so on sonnet that is
+    // (4000*3 + 8000*15)/1e6 = $0.1320 — which the old 0.10 cap rejected on
+    // every stock install.  0.60 leaves headroom for a pricier model.
+    per_phase_usd: 0.60,
     per_proposal_usd: 2,
     per_campaign_usd: 0,
   },
@@ -110,6 +115,9 @@ const PolicyConfigSchema = z.object({
   tests: z.object({
     cmd: z.string().min(1),
     secret_scan_cmd: z.string().optional(),
+    /** Run once in a fresh worktree before tests (e.g. `npm run build`
+     *  for compiled projects whose tests read dist/). */
+    setup_cmd: z.string().optional(),
   }),
   cadence: z.object({
     sense_every_minutes: z.number().int().positive(),
@@ -117,6 +125,10 @@ const PolicyConfigSchema = z.object({
     measure_wait_hours: z.number().int().positive(),
   }),
   concurrent_worktrees: z.number().int().positive(),
+  /** Per-phase model override (sense|ideate|prioritize|build|act|measure|learn
+   *  → model id, provider, or provider/model).  `default` applies to every
+   *  phase not listed.  Env MOD8_LOOP_MODEL* still wins over this. */
+  models: z.record(z.string(), z.string()).optional(),
   kill_switch_file: z.string().optional(),
   inherit_from: z.string().optional(),
   paused_until: z.string().optional(),
@@ -220,6 +232,7 @@ function mergeDefaults(raw: unknown): Record<string, unknown> {
     tests: { ...DEFAULTS.tests, ...(obj.tests as object | undefined) },
     cadence: { ...DEFAULTS.cadence, ...(obj.cadence as object | undefined) },
     concurrent_worktrees: obj.concurrent_worktrees ?? DEFAULTS.concurrent_worktrees,
+    models: obj.models,
     kill_switch_file: obj.kill_switch_file,
     inherit_from: obj.inherit_from,
     // YAML auto-parses ISO date literals into Date objects; coerce so

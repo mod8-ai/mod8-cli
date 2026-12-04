@@ -190,7 +190,30 @@ export async function runStructuredPhase<TOutput>(
     outputTokens = r.usage.outputTokens ?? 0;
     costUsd = estimateActualCost(pick.modelId, inputTokens, outputTokens);
   } catch (err) {
-    reason = err instanceof Error ? err.message : String(err);
+    const first = err instanceof Error ? err.message : String(err);
+    // ONE repair pass.  Providers without native JSON-schema output
+    // (DeepSeek, most OpenAI-compatible endpoints) sometimes emit an
+    // object that misses the schema; ask once more with the error quoted.
+    if (/did not match schema|No object generated/i.test(first)) {
+      try {
+        const r2 = await generateObject({
+          model: pick.connection.model,
+          system: opts.system,
+          prompt: `${opts.userMessage}\n\nYour previous answer was rejected: ${first.slice(0, 600)}\nReturn ONLY a JSON object that matches the schema exactly.`,
+          schema: opts.schema,
+          maxOutputTokens: opts.maxOutputTokens ?? 4000,
+        });
+        output = r2.object as TOutput;
+        inputTokens = r2.usage.inputTokens ?? 0;
+        outputTokens = r2.usage.outputTokens ?? 0;
+        costUsd = estimateActualCost(pick.modelId, inputTokens, outputTokens);
+        await events.append(ctx, { phase, kind: 'start', payload: { mode: 'structured-repair', firstError: first.slice(0, 200) } });
+      } catch (err2) {
+        reason = err2 instanceof Error ? err2.message : String(err2);
+      }
+    } else {
+      reason = first;
+    }
   }
 
   const durationMs = Date.now() - start;
@@ -219,6 +242,8 @@ export interface RunLlmToolsOptions<TOutput> extends LlmPhaseBaseOptions {
   userMessage: string;
   /** Max agent steps. */
   maxSteps?: number;
+  /** Hard wall-clock cap for the whole tool loop (default 12 min). */
+  hardTimeoutMs?: number;
   /** Caller maps the completed stream into the phase output. */
   finalize(streamSummary: { text: string; toolCalls: number; toolErrors: number }): TOutput | null;
 }
@@ -251,34 +276,60 @@ export async function runLlmToolsPhase<TOutput>(opts: RunLlmToolsOptions<TOutput
   let text = '';
   let toolCalls = 0;
   let toolErrors = 0;
+  const toolTrail: string[] = [];
   let reason: string | undefined;
   let inputTokens = 0;
   let outputTokens = 0;
 
+  // The model call had no timeout: tick #9 hung 17 minutes on a stream that
+  // never returned a byte.  Idle = no stream event for IDLE_MS; hard = total.
+  // Slower providers (DeepSeek ≈30s/tool call, non-streamed tool args) need
+  // more room: MOD8_LOOP_IDLE_MS / MOD8_LOOP_HARD_MS override the defaults.
+  const IDLE_MS = Number(process.env.MOD8_LOOP_IDLE_MS) || 120_000;
+  const HARD_MS = opts.hardTimeoutMs ?? (Number(process.env.MOD8_LOOP_HARD_MS) || 12 * 60_000);
+  const abort = new AbortController();
+  let idleTimer: NodeJS.Timeout | undefined;
+  const armIdle = () => { if (idleTimer) clearTimeout(idleTimer); idleTimer = setTimeout(() => { reason = `phase idle timeout (${IDLE_MS / 1000}s without a stream event)`; abort.abort(); }, IDLE_MS); };
+  const hardTimer = setTimeout(() => { reason = `phase hard timeout (${HARD_MS / 60_000}m)`; abort.abort(); }, HARD_MS);
   try {
+    armIdle();
     const result = streamText({
       model: pick.connection.model,
       system: opts.system,
       prompt: opts.userMessage,
       tools: opts.tools,
       stopWhen: stepCountIs(opts.maxSteps ?? 12),
+      abortSignal: abort.signal,
     });
     for await (const part of result.fullStream) {
+      armIdle();
       if (part.type === 'text-delta') text += (part as { text: string }).text;
-      else if (part.type === 'tool-call') toolCalls++;
+      else if (part.type === 'tool-call') {
+        toolCalls++;
+        const name = (part as { toolName?: string }).toolName ?? '?';
+        const input = (part as { input?: unknown }).input as Record<string, unknown> | undefined;
+        const arg = input && typeof input === 'object' ? String(input.path ?? input.command ?? input.pattern ?? '') : '';
+        if (toolTrail.length < 60) toolTrail.push(arg ? `${name}(${arg.slice(0, 80)})` : name);
+      }
       else if (part.type === 'tool-result') {
         const output = (part as { output?: unknown }).output;
         if (typeof output === 'string' && output.startsWith('Error:')) toolErrors++;
       } else if (part.type === 'error') {
-        reason = String((part as { error?: unknown }).error ?? 'streamText error');
+        const e = (part as { error?: unknown }).error;
+        reason = e instanceof Error ? `${e.name}: ${e.message}` : typeof e === 'object' && e ? JSON.stringify(e).slice(0, 600) : String(e ?? 'streamText error');
         break;
       }
     }
-    const usage = await result.usage;
-    inputTokens = usage.inputTokens ?? 0;
-    outputTokens = usage.outputTokens ?? 0;
+    if (!abort.signal.aborted) {
+      const usage = await result.usage;
+      inputTokens = usage.inputTokens ?? 0;
+      outputTokens = usage.outputTokens ?? 0;
+    }
   } catch (err) {
-    reason = err instanceof Error ? err.message : String(err);
+    if (reason === undefined) reason = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
+    clearTimeout(hardTimer);
   }
 
   const costUsd = estimateActualCost(pick.modelId, inputTokens, outputTokens);
@@ -286,11 +337,11 @@ export async function runLlmToolsPhase<TOutput>(opts: RunLlmToolsOptions<TOutput
   await budget.record(ctx, phase, costUsd, inputTokens, outputTokens, pick.modelId);
 
   if (reason !== undefined) {
-    await events.append(ctx, { phase, kind: 'error', payload: { reason, costUsd, toolCalls, toolErrors }, durationMs, costUsd });
+    await events.append(ctx, { phase, kind: 'error', payload: { reason, costUsd, toolCalls, toolErrors, toolTrail }, durationMs, costUsd });
     await audit.append(ctx, 'phase.error', { phase, reason, durationMs });
     return { ok: false, output: null, reason, durationMs };
   }
-  await events.append(ctx, { phase, kind: 'complete', payload: { model: pick.modelId, inputTokens, outputTokens, costUsd, toolCalls, toolErrors }, durationMs, costUsd });
+  await events.append(ctx, { phase, kind: 'complete', payload: { model: pick.modelId, inputTokens, outputTokens, costUsd, toolCalls, toolErrors, toolTrail }, durationMs, costUsd });
   await audit.append(ctx, 'phase.complete', { phase, durationMs, model: pick.modelId, costUsd });
   return { ok: true, output: opts.finalize({ text, toolCalls, toolErrors }), durationMs };
 }

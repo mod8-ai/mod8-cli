@@ -48,11 +48,22 @@ import { devHostAsk } from './commands/devHostAsk.js';
 import { devResolve } from './commands/devResolve.js';
 import { devProjectInfo } from './commands/devProjectInfo.js';
 import { devRoutingPrefs } from './commands/devRoutingPrefs.js';
+import { devLedger } from './commands/devLedger.js';
+import { teamCommand, type TeamOpts } from './commands/team.js';
 import { devWorkAsk } from './commands/devWorkAsk.js';
 import { devSimulate } from './commands/devSimulate.js';
 import { devHostSystem } from './commands/devHostSystem.js';
+import { driveCommand } from './commands/drive.js';
 import { readStdin } from './input/stdin.js';
 import { composePrompt } from './input/compose.js';
+import { createRequire } from 'node:module';
+
+// Single source of truth for the version: package.json at the package root
+// (../package.json relative to both src/cli.ts in dev and dist/cli.js when
+// built).  Reading it at runtime keeps `mod8 --version` from ever drifting
+// from the published package version again.
+const require = createRequire(import.meta.url);
+const { version: PKG_VERSION } = require('../package.json') as { version: string };
 
 const program = new Command();
 
@@ -61,7 +72,7 @@ program
   .description(
     'Talk to any LLM from your terminal — Claude, GPT, Gemini, DeepSeek, Mistral, Groq, anything OpenAI-compatible. BYOK.'
   )
-  .version('0.5.29');
+  .version(PKG_VERSION);
 
 program
   .argument('[prompt]', 'prompt to send (uses default provider unless a flag is set)')
@@ -196,6 +207,83 @@ program
   });
 
 program
+  .command('standup')
+  .description('The company briefing — what moved, what is stuck, what needs you (reads Claude Code memory + history, no prompt needed)')
+  .option('-d, --days <n>', 'window in days', '7')
+  .option('-p, --project <name>', 'only companies matching this label')
+  .option('--raw', 'print the deterministic digest without calling a model')
+  .option('--provider <id>', 'provider to brief with (anthropic | deepseek | groq | …); default: local Anthropic key, else any local key, else proxy')
+  .action(async (o: { days: string; project?: string; raw?: boolean; provider?: string }) => {
+    const { standupCommand } = await import('./commands/standup.js');
+    await standupCommand({ days: Number(o.days) || 7, project: o.project, raw: o.raw, provider: o.provider });
+  });
+
+program
+  .command('projects')
+  .description('Your connected projects: last tick, spend, cards waiting for you (same as /projects in the REPL)')
+  .action(async () => {
+    const { readCompanyBrain, renderProjects } = await import('./company/brain.js');
+    process.stdout.write(renderProjects(await readCompanyBrain()));
+  });
+
+program
+  .command('sync')
+  .description('Push your company brain (projects + cards) to the mod8 web dashboard and apply decisions made there (same as /sync in the REPL; needs `mod8 login`)')
+  .option('-s, --slug <slug>', 'only this project')
+  .option('--dry-run', 'build the payload and print what would be sent, without calling the backend')
+  .option('--json', 'print the result (and, with --dry-run, the payload) as JSON')
+  .action(async (o: { slug?: string; dryRun?: boolean; json?: boolean }) => {
+    const { syncCommand } = await import('./commands/sync.js');
+    await syncCommand({ slug: o.slug, dryRun: o.dryRun, json: o.json });
+  });
+
+program
+  .command('rule <slug> <text...>')
+  .description("Add a plain-English rule to a project's charter Non-goals (same as /rule in the REPL)")
+  .action(async (slug: string, words: string[]) => {
+    const { addCharterRule } = await import('./company/brain.js');
+    const r = await addCharterRule(slug, words.join(' '));
+    process.stdout.write(r.message + '\n');
+    if (!r.ok) process.exit(1);
+  });
+
+program
+  .command('marketing <sub> [args...]')
+  .description('Marketing role: `plan` drafts this week\'s posts as cards for you to approve, `status` shows the plan + channels, `answer <n> <text…>` answers open question #n (same as /marketing in the REPL)')
+  .option('-s, --slug <slug>', 'product slug (default: the connected project for this folder)')
+  .option('--provider <id>', 'provider or model to plan with (anthropic | deepseek | provider/model); default: the phase\'s configured model')
+  .action(async (sub: string, args: string[], o: { slug?: string; provider?: string }) => {
+    if (sub !== 'plan' && sub !== 'status' && sub !== 'answer') {
+      process.stderr.write("mod8 marketing: sub-command must be 'plan', 'status' or 'answer'\n");
+      process.exit(2);
+    }
+    const { marketingCommand } = await import('./commands/marketing.js');
+    await marketingCommand(sub, { slug: o.slug, provider: o.provider, args });
+  });
+
+program
+  .command('receipt')
+  .description('Friday receipt: what the Harness did this week per project — ticks, cards, hit rate, merges, posts, spend, what needs you (same as /receipt in the REPL)')
+  .option('-d, --days <n>', 'window in days', '7')
+  .option('-s, --slug <slug>', 'only this project')
+  .option('--raw', 'print the deterministic receipt without calling a model')
+  .option('--provider <id>', 'provider to narrate with (anthropic | deepseek | groq | …); default: local Anthropic key, else any local key, else proxy')
+  .action(async (o: { days: string; slug?: string; raw?: boolean; provider?: string }) => {
+    const { receiptCommand } = await import('./commands/receipt.js');
+    await receiptCommand({ days: Number(o.days) || 7, slug: o.slug, raw: o.raw, provider: o.provider });
+  });
+
+// Dev endpoint: print the company block appended to every chat turn's
+// system prompt, so specs can assert the REPL is briefed without a model.
+program
+  .command('dev:company-brain')
+  .description('print the company-brain system block (debug only)')
+  .action(async () => {
+    const { readCompanyBrain, buildCompanyBlock } = await import('./company/brain.js');
+    process.stdout.write(buildCompanyBlock(await readCompanyBrain()).trimStart() + '\n');
+  });
+
+program
   .command('verify')
   .description("Run mod8's self-verification spec suite (specs/*.yaml)")
   .action(async () => {
@@ -226,6 +314,15 @@ program
     await demoCommand();
   });
 
+program
+  .command('drive <script>')
+  .description('Run a scripted session against the real chat REPL and assert on what it renders')
+  .option('--json', 'emit machine-readable results instead of a report', false)
+  .option('--quiet', 'show pass/fail only, no replies', false)
+  .action(async (script: string, opts: { json: boolean; quiet: boolean }) => {
+    await driveCommand(script, { json: opts.json, quiet: opts.quiet });
+  });
+
 const loop = program
   .command('loop')
   .description('Self-improvement loop — sense → ideate → build → approve → measure → learn');
@@ -234,6 +331,7 @@ loop
   .description('Run one pass of the loop now (the cron-driven entry; Phase 1)')
   .option('--slug <slug>', 'product slug (default: mod8)')
   .option('--unsafe-no-lock', 'skip the advisory lock — debug only', false)
+  .option('-f, --force', 'ignore cadence gates and run every phase now', false)
   .action(async (opts: { slug?: string; unsafeNoLock?: boolean }) => {
     await loopTick(opts);
   });
@@ -315,12 +413,62 @@ loop
   });
 
 program
+  .command('social <sub> [args...]')
+  .description('Instagram posts by hand: `draft <files...> --as reel|story|photo|carousel --caption <text>` hosts the media and stages a card for approval (nothing posts until you approve it in `mod8 approvals`); `list` shows waiting drafts')
+  .requiredOption('-s, --slug <slug>', 'brand / product slug (e.g. safer)')
+  .option('--as <format>', 'reel | story | photo | carousel', 'reel')
+  .option('--caption <text>', 'post caption')
+  .option('--caption-file <path>', 'read the caption from a file')
+  .action(async (sub: string, args: string[], o: { slug: string; as: string; caption?: string; captionFile?: string }) => {
+    const social = await import('./company/social.js');
+    if (sub === 'list') {
+      const items = await social.listDrafts(o.slug);
+      if (items.length === 0) { process.stdout.write('no Instagram drafts waiting\n'); return; }
+      for (const it of items) process.stdout.write(`${it.id}  ${it.title}\n`);
+      return;
+    }
+    if (sub !== 'draft') {
+      process.stderr.write("mod8 social: sub-command must be 'draft' or 'list'\n");
+      process.exit(2);
+    }
+    try {
+      const { readFileSync } = await import('node:fs');
+      const caption = o.captionFile ? readFileSync(o.captionFile, 'utf8') : (o.caption ?? '');
+      const r = await social.draftPost({ slug: o.slug, files: args, format: o.as as never, caption });
+      if (r.shrunk.length) process.stdout.write(`shrunk to fit hosting: ${r.shrunk.join(', ')}\n`);
+      process.stdout.write(`hosted: ${r.media.map((m) => m.source).join(' ')}\n`);
+      process.stdout.write(`draft card ${r.approvalId} is waiting. Nothing is posted.\n`);
+      process.stdout.write(`approve: mod8 approvals --slug ${o.slug}   (or: mod8 approvals-cli decide ${r.approvalId} approve -s ${o.slug})\n`);
+    } catch (err) {
+      process.stderr.write(`mod8 social draft: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exit(1);
+    }
+  });
+
+program
   .command('approvals')
   .description('Review pending loop approvals (full-screen Ink panel — same as /approvals in chat)')
   .option('--slug <slug>', 'product slug (default: mod8)')
   .option('--kind <kind>', 'filter by kind (code|doc|website-copy|marketing|user-reply|experiment|paid-campaign|roadmap)')
   .action(async (opts: { slug?: string; kind?: string }) => {
     await approvalsCommand(opts);
+  });
+
+const approvalsCli = program.command('approvals-cli').description('Non-interactive approvals (for scripts and tests)');
+approvalsCli
+  .command('list')
+  .option('-s, --slug <slug>', 'product slug', 'mod8')
+  .action(async (o: { slug: string }) => {
+    const { approvalsList } = await import('./approval/command.js');
+    await approvalsList(o);
+  });
+approvalsCli
+  .command('decide <id> <verdict>')
+  .description("approve|reject — approve dispatches the act phase like the panel's [a]")
+  .option('-s, --slug <slug>', 'product slug', 'mod8')
+  .action(async (id: string, verdict: string, o: { slug: string }) => {
+    const { approvalsDecide } = await import('./approval/command.js');
+    await approvalsDecide(id, verdict, o);
   });
 
 program
@@ -417,6 +565,18 @@ program
 // for a few canonical provider ids.  Pure (no network).  Used by the login
 // behavioral spec.
 program
+  .command('dev:host-route')
+  .description("print mod8's own-voice fuel ladder: which accounts it would speak through, in order (no network)")
+  .option('--failed <ids>', 'comma-separated provider ids to treat as already dry')
+  .option('--reset', 'forget which tanks were good/dry')
+  .option('--mark-dry <id>', 'record that this provider reported it cannot pay')
+  .option('--mark-good <id>', 'record that this provider answered')
+  .action(async (opts: { failed?: string; reset?: boolean; markDry?: string; markGood?: string }) => {
+    const { devHostRoute } = await import('./commands/devHostRoute.js');
+    await devHostRoute(opts);
+  });
+
+program
   .command('dev:auth-status')
   .description('print resolved auth.json + proxy routing decision (no network)')
   .action(async () => {
@@ -457,6 +617,27 @@ program
     await devResolve(input);
   });
 
+// Dev endpoint: show which provider/model the Harness would use for a
+// phase after env (MOD8_LOOP_MODEL*) and policy.yaml `models:` overrides.
+// Resolution only — never opens a connection, never needs a key.
+program
+  .command('dev:loop-model <phase>')
+  .option('--slug <slug>', 'product slug whose policy.yaml models: to apply')
+  .description('print the resolved Harness model for a loop phase (debug only)')
+  .action(async (phase: string, opts: { slug?: string }) => {
+    const { resolveModel } = await import('./agent/providerModel.js');
+    const { resolvePhaseModelId, setPolicyModels } = await import('./loop/modelPicker.js');
+    if (opts.slug) {
+      const { loadPolicy } = await import('./loop/policy.js');
+      const { buildProductContext } = await import('./memory/paths.js');
+      const policy = await loadPolicy(buildProductContext(opts.slug, process.cwd(), 0));
+      setPolicyModels(policy.models);
+    }
+    const id = resolvePhaseModelId(phase as never);
+    const r = resolveModel(id);
+    process.stdout.write(`${phase} → ${r.kind} ${r.modelId}\n`);
+  });
+
 // Dev endpoint: derive the project identity that mod8 would send with
 // each run-tracking call.  Used by behavioral specs to lock in cwd
 // → projectId, stack detection, and .mod8/project.yaml override handling.
@@ -475,6 +656,52 @@ program
   .description('debug only — drive loadPrefs / recordPick / preferredProviderFor')
   .action(async (action: string, arg1?: string, arg2?: string) => {
     await devRoutingPrefs(action, arg1, arg2);
+  });
+
+// Dev endpoint: drive the turn ledger (one row per work turn).
+program
+  .command('dev:ledger <action> [args...]')
+  .description('debug only — drive the turn ledger (classify / turn / recommend / override / check / recent / summary / why)')
+  .action(async (action: string, args: string[] = []) => {
+    await devLedger(action, args);
+  });
+
+// The model team: who does what, benchmark jobs from this repo, the
+// routing experiment, approved examples, private specialists, ideas.
+program
+  .command('team [action] [args...]')
+  .description('your model team: show | learning | learn | pin | tasks | experiment | experiments | examples | forget | specialist | ideas')
+  .option('--json', 'machine-readable output')
+  .option('--mock', 'experiment: free simulation with mock members')
+  .option('--dry-run', 'experiment: print the calls and the price, send nothing')
+  .option('--real', 'experiment: real members (needs --spend-cap)')
+  .option('--spend-cap <usd>', 'stop before spending more than this')
+  .option('--per-kind <n>', 'unseen tasks per job kind')
+  .option('--calib <n>', 'seen (calibration) tasks per job kind')
+  .option('--members <ids>', 'comma-separated member ids')
+  .option('--default <member>', "the developer's default member (baseline)")
+  .option('--kinds <list>', 'tests,review')
+  .option('--seed <s>', 'simulation seed')
+  .option('--repo <path>', 'repo to use instead of the current folder')
+  .option('--scope <scope>', 'examples: personal | company')
+  .option('--kind <jobKind>', 'examples add: job kind')
+  .option('--prompt-file <path>', 'examples add: prompt text file')
+  .option('--answer-file <path>', 'examples add: answer text file')
+  .option('--endpoint <url>', 'specialist add: local OpenAI-compatible endpoint')
+  .option('--model <name>', 'specialist add: model name')
+  .option('--baseline <member>', 'specialist validate: member to compare with')
+  .option('--product <slug>', 'ideas card: product whose /approvals gets the card')
+  .option('--since <days>', 'learn: how far back to look (default 30)')
+  .option('--max <n>', 'learn: most new examples in one run (default 20)')
+  .action(async (action: string | undefined, args: string[] = [], opts: TeamOpts) => {
+    await teamCommand(action, args, opts);
+  });
+
+program
+  .command('forget <project>')
+  .description('remove every learning example taken from one project')
+  .action(async (project: string) => {
+    await teamCommand('forget', [project], {});
   });
 
 // Dev endpoint: one-shot through WORK-mode system prompt for the given
@@ -701,11 +928,11 @@ async function printStartupBanner(): Promise<void> {
     // first-run users staring at an empty REPL with no clue what to do.
     process.stderr.write(
       chalk.yellow(`No providers configured yet. To get started:\n`) +
-      chalk.dim(`  · ${chalk.bold('mod8 login')}            (recommended — hosted proxy, all four providers)\n`) +
-      chalk.dim(`  · ${chalk.bold('mod8 keys set <id>')}    (BYOK — claude, openai, gemini, deepseek, …)\n`)
+      chalk.dim(`  · ${chalk.bold('mod8 keys set <id>')}    (recommended — bring your own key: claude, openai, gemini, deepseek, …)\n`) +
+      chalk.dim(`  · ${chalk.bold('mod8 login')}            (optional — connects your mod8 dashboard & account)\n`)
     );
   } else {
-    process.stderr.write(chalk.dim(`Local mode — ${local.length} provider${local.length === 1 ? '' : 's'} configured (mod8 login to use the hosted proxy)\n`));
+    process.stderr.write(chalk.dim(`Ready — ${local.length} provider${local.length === 1 ? '' : 's'} configured with your own key${local.length === 1 ? '' : 's'} (mod8 login to connect your dashboard)\n`));
   }
 }
 

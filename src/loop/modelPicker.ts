@@ -25,7 +25,20 @@ const DEFAULT_BY_PHASE: Record<PhaseId, string> = {
   act: 'claude-haiku-4-5',
   measure: 'claude-sonnet-4-6',
   learn: 'claude-haiku-4-5',
+  marketing: 'claude-sonnet-4-6',
 };
+
+/** Set once per tick from policy.yaml `models:`; cleared by the caller. */
+let policyModels: Record<string, string> | undefined;
+export function setPolicyModels(m: Record<string, string> | undefined): void { policyModels = m; }
+
+/** Precedence: MOD8_LOOP_MODEL_<PHASE> > MOD8_LOOP_MODEL > policy models.<phase> > policy models.default > built-in. */
+export function resolvePhaseModelId(phase: PhaseId): string {
+  const envPhase = process.env[`MOD8_LOOP_MODEL_${phase.toUpperCase()}`]?.trim();
+  const envAll = process.env.MOD8_LOOP_MODEL?.trim();
+  const fromPolicy = policyModels?.[phase] ?? policyModels?.default;
+  return envPhase || envAll || fromPolicy || DEFAULT_BY_PHASE[phase];
+}
 
 export interface PhaseModelPick {
   modelId: string;
@@ -48,7 +61,9 @@ export async function pickModelFor(phase: PhaseId, override?: string): Promise<P
       connection: { model: null as unknown as ProviderConnection['model'], source: 'local' },
     };
   }
-  const id = override ?? DEFAULT_BY_PHASE[phase];
+  // MOD8_LOOP_MODEL=<model> routes every phase to one model (e.g. deepseek-chat
+  // when the Anthropic proxy is out of credits); MOD8_LOOP_MODEL_<PHASE> wins per phase.
+  const id = override ?? resolvePhaseModelId(phase);
   try {
     const resolved = resolveModel(id);
     const conn = await buildProviderModel(resolved);

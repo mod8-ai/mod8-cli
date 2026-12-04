@@ -1,6 +1,6 @@
 {
   "name": "mod8-cli",
-  "version": "0.5.29",
+  "version": "0.5.32",
   "description": "The AI coding terminal that picks the best model for you. mod8 routes each task to Claude, GPT, Gemini, or DeepSeek — compares them side-by-side, switches mid-task, and ships sites with one command.",
   "type": "module",
   "bin": {
@@ -17,7 +17,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/cli.ts",
-    "test": "node test/sessions.test.mjs && node test/session-flow.test.mjs",
+    "test": "node test/sessions.test.mjs && node test/session-flow.test.mjs && node test/meta-ig.test.mjs && node test/social-draft.test.mjs && node test/team.test.mjs && node test/learning.test.mjs",
     "verify": "node ./bin/mod8.js verify",
     "prepublishOnly": "npm run build"
   },
@@ -69,6 +69,7 @@
     "commander": "^14.0.3",
     "diff": "^9.0.0",
     "ink": "^7.0.2",
+    "ink-testing-library": "^4.0.0",
     "ink-text-input": "^6.0.0",
     "js-yaml": "^4.1.1",
     "openai": "^6.36.0",
@@ -81,7 +82,6 @@
     "@types/js-yaml": "^4.0.9",
     "@types/node": "^25.6.0",
     "@types/react": "^19.2.14",
-    "ink-testing-library": "^4.0.0",
     "tsx": "^4.21.0",
     "typescript": "^6.0.3"
   }

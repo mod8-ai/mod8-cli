@@ -27,13 +27,13 @@
  */
 
 import { runDeterministicPhase, type PhaseResult } from '../runPhase.js';
-import { load as loadApproval, decide as decideApproval } from '../../approval/store.js';
+import { load as loadApproval, recordOutcome } from '../../approval/store.js';
 import { capture as captureSnapshot } from '../../memory/snapshots.js';
 import * as worktree from '../worktree.js';
 import * as state from '../state.js';
 import * as events from '../events.js';
 import * as audit from '../audit.js';
-import { get as getAdapter } from '../adapters/registry.js';
+import { get as getAdapter, loadAllAdapters } from '../adapters/registry.js';
 import { effectiveAutonomy } from '../policy.js';
 import type { PolicyConfig, ProductContext } from '../types.js';
 import type { ActionResult } from '../adapters/types.js';
@@ -57,6 +57,10 @@ export async function run(
   policy: PolicyConfig,
   input: ActInput
 ): Promise<PhaseResult<ActOutput>> {
+  // Approvals from the REPL / approvals-cli reach act without a tick having
+  // run loadAllAdapters(); make sure every sink (github, meta, …) is
+  // registered before dispatch.  Idempotent — re-imports are no-ops.
+  await loadAllAdapters();
   return runDeterministicPhase<ActOutput>({
     ctx,
     phase: 'act',
@@ -132,7 +136,7 @@ export async function run(
       if (!result || failureReason) {
         // Roll the approval back to a failed state.
         try {
-          await decideApproval(ctx, approval.id, {
+          await recordOutcome(ctx, approval.id, {
             state: 'failed',
             decidedBy: 'act-phase',
             appliedResult: { error: failureReason ?? 'no result returned' },
@@ -151,7 +155,7 @@ export async function run(
       // hard-fail; Phase 4 wiring will downgrade-to-approval-at-L+1.
       if (!result.rollbackRecipe?.description || !result.rollbackRecipe?.payload) {
         failureReason = `adapter ${result.adapter} returned no rollback recipe`;
-        await decideApproval(ctx, approval.id, {
+        await recordOutcome(ctx, approval.id, {
           state: 'failed',
           decidedBy: 'act-phase',
           appliedResult: { error: failureReason },
@@ -166,7 +170,7 @@ export async function run(
 
       // 3. Mark approval applied + set waitUntilTs for measure.
       const waitUntilTs = Date.now() + policy.cadence.measure_wait_hours * 60 * 60 * 1000;
-      await decideApproval(ctx, approval.id, {
+      await recordOutcome(ctx, approval.id, {
         state: 'applied',
         decidedBy: 'act-phase',
         appliedResult: { ...result.payload, rollback: result.rollbackRecipe },
@@ -229,8 +233,24 @@ async function mergeLocally(ctx: ProductContext, approval: import('../../approva
   if (!handle) {
     throw new Error(`worktree for proposal ${approval.proposalId} no longer exists`);
   }
-  // Fast-forward merge if possible.
-  await execFileP('git', ['merge', '--ff', handle.branch], { cwd: ctx.repoRoot });
+  // Safe merge: refuse on a dirty tracked tree (a merge would tangle the
+  // user's in-progress edits with the loop's), fast-forward when possible,
+  // otherwise a real merge commit — and abort cleanly on conflict so the
+  // repo is never left mid-merge.
+  const dirty = (await execFileP('git', ['status', '--porcelain', '--untracked-files=no'], { cwd: ctx.repoRoot })).stdout.trim();
+  if (dirty) {
+    throw new Error(`repo has uncommitted tracked changes — commit or stash before approving:\n${dirty.slice(0, 400)}`);
+  }
+  try {
+    await execFileP('git', ['merge', '--ff-only', handle.branch], { cwd: ctx.repoRoot });
+  } catch {
+    try {
+      await execFileP('git', ['merge', '--no-ff', '--no-edit', '-m', `Merge ${handle.branch}\n\n${ctx.selfCommitTrailer}/${approval.proposalId}`, handle.branch], { cwd: ctx.repoRoot });
+    } catch (err) {
+      try { await execFileP('git', ['merge', '--abort'], { cwd: ctx.repoRoot }); } catch { /* nothing to abort */ }
+      throw new Error(`merge of ${handle.branch} conflicted and was aborted: ${err instanceof Error ? err.message.slice(0, 300) : String(err)}`);
+    }
+  }
   // Capture the resulting sha for rollback.
   const after = await execFileP('git', ['rev-parse', 'HEAD'], { cwd: ctx.repoRoot });
   const newSha = after.stdout.trim();
@@ -248,7 +268,11 @@ async function mergeLocally(ctx: ProductContext, approval: import('../../approva
 }
 
 function adapterForActionType(type: string, channel?: string): string {
-  if (type === 'social-post' || type === 'user-reply') return channel ?? 'unknown';
+  if (type === 'social-post') {
+    if (channel === 'facebook' || channel === 'instagram' || channel === 'meta') return 'meta';
+    return channel ?? 'unknown';
+  }
+  if (type === 'user-reply') return channel ?? 'unknown';
   if (type === 'website-copy') return 'vercel';
   if (type === 'experiment') return 'posthog';
   if (type === 'ad-spend') return 'google-ads';

@@ -545,11 +545,35 @@ export function isHelpCommand(input: string): boolean {
   return /^\s*\/(help|\?|commands)\s*$/i.test(input);
 }
 
+/** True when the input is exactly the `/mode` command (no args).  Prints
+ *  mod8's TWO real run-states (host versus work) and the current provider,
+ *  so a user hunting for an "auto/manual" toggle gets the actual model.
+ *  mod8 deliberately has no "auto/manual/other mode" settings — the closest
+ *  idea ("let the loop run on its own") is the L1–L5 loop autonomy you set
+ *  in a product's policy.yaml, which is separate from this chat REPL. */
+export function isModeCommand(input: string): boolean {
+  return /^\s*\/mode\s*$/i.test(input);
+}
+
 /** True when the input is exactly the `/why` command (no args).  Prints
  *  the last N routing decisions with reasons — the user-facing proof
  *  that mod8's "smart routing" is actually doing something. */
 export function isWhyCommand(input: string): boolean {
   return /^\s*\/why\s*$/i.test(input);
+}
+
+/** True when the input is exactly `/team`: the model team view (same as
+ *  `mod8 team`). */
+export function isTeamCommand(input: string): boolean {
+  return /^\s*\/team\s*$/i.test(input);
+}
+
+/** `/learn` or `/learn company`: save the last turn as a pending example.
+ *  Returns the scope, or null when the input is not /learn. */
+export function parseLearnCommand(input: string): 'personal' | 'company' | null {
+  const m = /^\s*\/learn(?:\s+(personal|company))?\s*$/i.exec(input);
+  if (!m) return null;
+  return (m[1]?.toLowerCase() as 'personal' | 'company' | undefined) ?? 'personal';
 }
 
 /** True when the input is exactly `/diagnose` — prints node/mod8
@@ -580,7 +604,58 @@ export function parseTopupCommand(input: string): number | null {
 /** True when the input is exactly `/approvals` — opens the inline
  *  approval panel for the mod8 self-improvement loop. */
 export function isApprovalsCommand(input: string): boolean {
-  return /^\s*\/approvals\s*$/i.test(input);
+  return /^\s*\/approvals(\s+[a-z0-9][a-z0-9-]*)?\s*$/i.test(input);
+}
+
+/** Slug after `/approvals`, if any. */
+export function approvalsSlugOf(input: string): string | undefined {
+  return /^\s*\/approvals\s+([a-z0-9][a-z0-9-]*)\s*$/i.exec(input)?.[1]?.toLowerCase();
+}
+
+/** `/projects` — company brain project list. */
+export function isProjectsCommand(input: string): boolean {
+  return /^\s*\/projects\s*$/i.test(input);
+}
+
+/** `/approve apr_…` | `/reject apr_…` → verdict + id, else null. */
+export function parseDecideCommand(input: string): { verdict: 'approve' | 'reject'; id: string } | null {
+  const m = /^\s*\/(approve|reject)\s+(apr_[A-Za-z0-9_-]+)\s*$/i.exec(input);
+  return m ? { verdict: m[1]!.toLowerCase() as 'approve' | 'reject', id: m[2]! } : null;
+}
+
+/** `/rule <slug>: <text>` → slug + rule text, else null. */
+export function parseRuleCommand(input: string): { slug: string; rule: string } | null {
+  const m = /^\s*\/rule\s+([a-z0-9][a-z0-9-]*)\s*:\s*(.+?)\s*$/i.exec(input);
+  return m ? { slug: m[1]!.toLowerCase(), rule: m[2]! } : null;
+}
+
+export type MarketingReplCommand =
+  | { sub: 'plan' | 'status'; slug: string | null }
+  | { sub: 'answer'; slug: string; n: number; text: string };
+
+/** `/marketing [<slug>]` → status; `/marketing plan [<slug>]` → run the plan;
+ *  `/marketing answer <slug> <n> <text…>` → answer open question #n.
+ *  A missing slug comes back as null (the caller defaults it to the cwd's
+ *  product, like the CLI) — so `/marketing plan` is a plan, never a status
+ *  for a product called "plan".  Null when the input is not /marketing. */
+export function parseMarketingCommand(input: string): MarketingReplCommand | null {
+  if (!/^\s*\/marketing(\s|$)/i.test(input)) return null;
+  const ans = /^\s*\/marketing\s+answer\s+([a-z0-9][a-z0-9-]*)\s+(\d+)\s+(\S.*)$/i.exec(input);
+  if (ans) return { sub: 'answer', slug: ans[1]!.toLowerCase(), n: Number(ans[2]), text: ans[3]!.trim() };
+  const m = /^\s*\/marketing(?:\s+(plan|status))?(?:\s+([a-z0-9][a-z0-9-]*))?\s*$/i.exec(input);
+  if (!m) return null;
+  return { sub: (m[1]?.toLowerCase() as 'plan' | 'status' | undefined) ?? 'status', slug: m[2]?.toLowerCase() ?? null };
+}
+
+/** `/sync [<slug>]` — push the company brain to the web + apply web decisions. */
+export function parseSyncCommand(input: string): { slug?: string } | null {
+  const m = /^\s*\/sync(?:\s+([a-z0-9][a-z0-9-]*))?\s*$/i.exec(input);
+  return m ? (m[1] ? { slug: m[1].toLowerCase() } : {}) : null;
+}
+
+/** `/receipt` — the Friday receipt, printed raw (no model). */
+export function isReceiptCommand(input: string): boolean {
+  return /^\s*\/receipt\s*$/i.test(input);
 }
 
 /** True when the input is exactly `/halt` — activates the loop kill

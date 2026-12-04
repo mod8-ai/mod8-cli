@@ -1,0 +1,115 @@
+name: behavior — the turn ledger
+description: |
+  Every work-mode turn writes one row to $MOD8_CONFIG_DIR/ledger.jsonl.
+  It replaces routing.jsonl and routing-prefs.json (which lived in two
+  different folders).  This spec pins:
+    1. Job kind is classified for every prompt: plan, code, tests, review, other.
+    2. Tests and review turns are recorded even though their topics are
+       ride-along (no comparison panel).
+    3. Turn rows land in the ledger file under MOD8_CONFIG_DIR.
+    4. overrideOf is written: on override rows and on turns that ran on a
+       provider other than the recommended one.
+    5. Routing preferences are derived from ledger turns; no separate
+       routing-prefs.json is written.
+    6. What /why shows comes from the ledger, newest first, with outcome.
+
+tests:
+  - name: empty ledger says so
+    shell: 'mod8 dev:ledger why'
+    expect:
+      stdout_contains: 'ledger empty'
+
+  - name: job kind — writing tests
+    shell: 'mod8 dev:ledger classify write unit tests for the date parser'
+    expect:
+      stdout_contains: '"jobKind":"tests"'
+
+  - name: job kind — reviewing changes
+    shell: 'mod8 dev:ledger classify review my changes in auth.ts before I push'
+    expect:
+      stdout_contains: '"jobKind":"review"'
+
+  - name: job kind — review language wins over test language
+    shell: 'mod8 dev:ledger classify can you review the tests in parser.spec.ts'
+    expect:
+      stdout_contains: '"jobKind":"review"'
+
+  - name: job kind — plan
+    shell: 'mod8 dev:ledger classify what is the best architecture for billing'
+    expect:
+      stdout_contains: '"jobKind":"plan"'
+
+  - name: job kind — code
+    shell: 'mod8 dev:ledger classify add a dark mode toggle component'
+    expect:
+      stdout_contains: '"jobKind":"code"'
+
+  - name: job kind — other
+    shell: 'mod8 dev:ledger classify hello there'
+    expect:
+      stdout_contains: '"jobKind":"other"'
+
+  - name: a turn row is written to the ledger file with its job kind
+    setup:
+      - shell: 'mod8 dev:ledger turn tests testing anthropic > /dev/null'
+    shell: 'cat $MOD8_CONFIG_DIR/ledger.jsonl'
+    expect:
+      file_exists: '$MOD8_CONFIG_DIR/ledger.jsonl'
+      stdout_matches: '"kind":"turn".*"jobKind":"tests".*"topic":"testing".*"provider":"anthropic"'
+
+  - name: tests and review turns both count in the summary
+    setup:
+      - shell: |
+          mod8 dev:ledger turn tests testing anthropic > /dev/null
+          mod8 dev:ledger turn review general openai > /dev/null
+          mod8 dev:ledger turn review general openai error > /dev/null
+    shell: 'mod8 dev:ledger summary'
+    expect:
+      stdout_matches:
+        - '"jobKind":"tests","turns":1,"ok":1,"errors":0'
+        - '"jobKind":"review","turns":2,"ok":1,"errors":1'
+
+  - name: an override row carries overrideOf
+    shell: 'mod8 dev:ledger override frontend-ui anthropic openai'
+    expect:
+      stdout_matches: '"kind":"override".*"provider":"openai","overrideOf":"anthropic"'
+
+  - name: a turn on a non-recommended provider carries overrideOf
+    shell: 'mod8 dev:ledger turn code frontend-ui openai ok anthropic'
+    expect:
+      stdout_contains: '"overrideOf":"anthropic"'
+
+  - name: routing preferences come from ledger turns
+    setup:
+      - shell: |
+          mod8 dev:ledger turn code frontend-ui openai > /dev/null
+          mod8 dev:ledger turn code frontend-ui openai > /dev/null
+          mod8 dev:ledger turn code frontend-ui anthropic > /dev/null
+    shell: 'mod8 dev:routing-prefs preferred frontend-ui 2'
+    expect:
+      stdout_contains: '"preferred":"openai"'
+
+  - name: failed turns do not count as picks
+    setup:
+      - shell: |
+          mod8 dev:ledger turn code database google error > /dev/null
+          mod8 dev:ledger turn code database google error > /dev/null
+    shell: 'mod8 dev:routing-prefs preferred database 2'
+    expect:
+      stdout_contains: '"preferred":null'
+
+  - name: no separate routing-prefs.json is written
+    setup:
+      - shell: 'mod8 dev:routing-prefs record frontend-ui anthropic > /dev/null'
+    shell: 'test -e $MOD8_CONFIG_DIR/routing-prefs.json && echo present || echo absent'
+    expect:
+      stdout_contains: 'absent'
+
+  - name: why lists rows newest first with outcome
+    setup:
+      - shell: |
+          mod8 dev:ledger turn code backend-api anthropic > /dev/null
+          mod8 dev:ledger turn review general deepseek error > /dev/null
+    shell: 'mod8 dev:ledger why'
+    expect:
+      stdout_matches: 'turn +review/general +deepseek dev +error[\s\S]*turn +code/backend-api +anthropic dev +ok'

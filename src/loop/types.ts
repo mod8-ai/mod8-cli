@@ -42,7 +42,8 @@ export type PhaseId =
   | 'build'         // build + stage
   | 'act'
   | 'measure'
-  | 'learn';
+  | 'learn'
+  | 'marketing';   // marketing role: positioning → posts as approval cards (src/company/marketing.ts)
 
 /** One emitted event from a phase.  Written to events.jsonl, consumed
  *  by `mod8 loop logs` and `mod8 loop status`. */
@@ -55,7 +56,7 @@ export interface PhaseEvent {
   /** Lifecycle marker.  start/complete bracket every real run;
    *  not-implemented is emitted by Phase 1 stubs; skipped is emitted
    *  by scheduler when a phase is gated out this tick. */
-  kind: 'start' | 'complete' | 'error' | 'skipped' | 'not-implemented' | 'budget-exhausted' | 'kill-switch';
+  kind: 'start' | 'complete' | 'error' | 'skipped' | 'not-implemented' | 'budget-exhausted' | 'kill-switch' | 'auto-commit' | 'no-diff';
   /** Free-form structured payload — phase-specific. */
   payload?: Record<string, unknown>;
   durationMs?: number;
@@ -137,13 +138,15 @@ export interface PolicyConfig {
     legal_claims: 'forbidden' | 'approval-required' | 'allowed';
     pricing_claims: 'forbidden' | 'approval-required' | 'allowed';
   };
-  tests: { cmd: string; secret_scan_cmd?: string };
+  tests: { cmd: string; secret_scan_cmd?: string; setup_cmd?: string };
   cadence: {
     sense_every_minutes: number;
     ideate_every_hours: number;
     measure_wait_hours: number;
   };
   concurrent_worktrees: number;
+  /** Per-phase model override from policy.yaml `models:` (phase → model|provider|provider/model; `default` for the rest). */
+  models?: Record<string, string>;
   kill_switch_file?: string;
   /** Phase 4 — name of a parent policy under products/<parent>/ to
    *  inherit from.  Phase 1 ignores this. */

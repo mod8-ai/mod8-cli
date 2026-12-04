@@ -1,58 +1,39 @@
 /**
  * Per-user routing preferences — the personalization layer.
  *
- * Every time the user picks a provider for a given topic (either by
- * accepting mod8's static recommendation or by explicitly overriding
- * with "use X" / "/handoff X"), we increment a counter in
- * ~/.mod8/routing-prefs.json:
+ * Preferences are DERIVED from the turn ledger (src/storage/turnLedger.ts):
+ * every successful work turn there is one (topic, provider) pick.  There
+ * is no separate counter file any more, so the panel's "your usual pick"
+ * can always be traced back to real turns with `/why` or `mod8 dev:ledger`.
  *
  *   {
  *     "frontend-ui":  { "anthropic": 18, "openai":  3 },
- *     "backend-api":  { "openai":    7,  "anthropic": 1 },
- *     "database":     { "google":    4 }
+ *     "backend-api":  { "openai":    7,  "anthropic": 1 }
  *   }
  *
- * The most-picked provider per topic becomes the user's "usual pick"
- * for that topic — which the comparison panel marks with a ★ even if
- * the static recommendation differs.  Means after a week of use, the
- * panel reflects YOUR routing habits, not just the curated defaults.
- *
- * Stored under $MOD8_CONFIG_DIR (defaults to ~/.mod8/) so the verify
- * sandbox can override it cleanly.  Best-effort I/O: a read failure
- * yields an empty prefs map, a write failure logs to stderr but never
- * throws (recording a pref is telemetry, not core flow).
+ * The old routing-prefs.json (in ~/.mod8, or $MOD8_CONFIG_DIR) is still
+ * READ, never written, so counts from earlier versions are not lost.
  */
 
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { appendRow, classifyJobKind, digest, pickCounts, readAll } from '../storage/turnLedger.js';
 
 export type ProviderId = string;
 export type TopicKey = string;
 
-/** Per-topic provider tallies.  The keys are provider ids (anthropic /
- *  openai / google / deepseek); values are how many times the user has
- *  picked that provider for this topic.  Higher = stronger preference. */
+/** Per-topic provider tallies.  Higher = stronger preference. */
 export type RoutingPrefs = Record<TopicKey, Record<ProviderId, number>>;
 
-const PREFS_FILENAME = 'routing-prefs.json';
-
-function configDir(): string {
-  return process.env['MOD8_CONFIG_DIR'] ?? join(homedir(), '.mod8');
+function legacyPrefsPath(): string {
+  return join(process.env['MOD8_CONFIG_DIR'] ?? join(homedir(), '.mod8'), 'routing-prefs.json');
 }
 
-function prefsPath(): string {
-  return join(configDir(), PREFS_FILENAME);
-}
-
-export async function loadPrefs(): Promise<RoutingPrefs> {
+async function loadLegacyPrefs(): Promise<RoutingPrefs> {
   try {
-    const raw = await fs.readFile(prefsPath(), 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return {};
-    }
-    // Shallow validate: top-level keys → string-keyed object of numbers.
+    const parsed = JSON.parse(await fs.readFile(legacyPrefsPath(), 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
     const out: RoutingPrefs = {};
     for (const [topic, counts] of Object.entries(parsed as Record<string, unknown>)) {
       if (!counts || typeof counts !== 'object' || Array.isArray(counts)) continue;
@@ -68,31 +49,36 @@ export async function loadPrefs(): Promise<RoutingPrefs> {
   }
 }
 
-async function savePrefs(prefs: RoutingPrefs): Promise<void> {
-  try {
-    await fs.mkdir(configDir(), { recursive: true });
-    await fs.writeFile(prefsPath(), JSON.stringify(prefs, null, 2), {
-      mode: 0o600,
-    });
-  } catch (err) {
-    process.stderr.write(
-      `mod8: failed to save routing prefs: ${err instanceof Error ? err.message : String(err)}\n`
-    );
+export async function loadPrefs(): Promise<RoutingPrefs> {
+  const out = await loadLegacyPrefs();
+  const fromLedger = pickCounts(await readAll());
+  for (const [topic, counts] of Object.entries(fromLedger)) {
+    const merged = (out[topic] ??= {});
+    for (const [prov, n] of Object.entries(counts)) merged[prov] = (merged[prov] ?? 0) + n;
   }
+  return out;
 }
 
-/** Record that the user picked `provider` for `topic`.  Increments the
- *  per-(topic, provider) counter.  No-op when topic is empty (rideAlong
- *  or general categories pass through here as empty strings). */
+/** Record a (topic, provider) pick without a real turn — writes a ledger
+ *  row with source 'dev'.  The chat REPL does NOT call this: its turn
+ *  rows already count.  Used by `mod8 dev:routing-prefs record`. */
 export async function recordPick(
   topic: TopicKey | null | undefined,
   provider: ProviderId
 ): Promise<void> {
   if (!topic || !provider) return;
-  const prefs = await loadPrefs();
-  if (!prefs[topic]) prefs[topic] = {};
-  prefs[topic][provider] = (prefs[topic][provider] ?? 0) + 1;
-  await savePrefs(prefs);
+  await appendRow({
+    kind: 'turn',
+    ts: Date.now(),
+    jobKind: classifyJobKind(''),
+    topic,
+    provider,
+    model: '',
+    durationMs: 0,
+    outcome: 'ok',
+    promptDigest: digest(''),
+    source: 'dev',
+  });
 }
 
 /** Returns the provider the user picks most often for this topic, or

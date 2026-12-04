@@ -36,6 +36,7 @@ export function listByKind(kind: 'source' | 'sink' | 'both'): Adapter<AdapterCre
  *  calls register() on import. */
 export async function loadPhase1Adapters(): Promise<void> {
   await import('./git-local.js');
+  await import('./claude-code.js');
   await import('./github.js');
 }
 
@@ -62,6 +63,7 @@ export async function loadPhase4Adapters(): Promise<void> {
   await import('./front.js');
   await import('./email-imap.js');
   await import('./twitter.js');
+  await import('./meta.js');
   await import('./bluesky.js');
   await import('./hn.js');
   await import('./reddit.js');

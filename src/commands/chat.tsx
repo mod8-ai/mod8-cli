@@ -31,11 +31,7 @@ import {
   isRideAlong,
   type Topic,
 } from '../agent/topicRouter.js';
-import {
-  loadPrefs,
-  recordPick,
-  type RoutingPrefs,
-} from '../agent/routingPrefs.js';
+import { loadPrefs, type RoutingPrefs } from '../agent/routingPrefs.js';
 import { buildAgentSystemPrompt } from '../agent/systemPrompt.js';
 import { readProjectContext } from '../agent/projectContext.js';
 import { shapeProjectContextForProvider } from '../agent/contextShaping.js';
@@ -54,7 +50,7 @@ import { buildHostSystem, readHostContext } from '../providers/hostSystem.js';
 import { buildWorkSystem } from '../providers/workSystem.js';
 import { workerNameFor } from '../providers/displayName.js';
 import { classifyError } from '../util/errors.js';
-import { formatCost } from '../providers/pricing.js';
+import { formatCost, priceFor } from '../providers/pricing.js';
 import type { StreamUsage } from '../providers/types.js';
 import {
   type Session,
@@ -87,17 +83,37 @@ import {
   GOAL_CLEAR_SENTINEL,
   isCostCommand,
   isHelpCommand,
+  isModeCommand,
   isWhyCommand,
+  isTeamCommand,
+  parseLearnCommand,
   isDiagnoseCommand,
   isBalanceCommand,
   isApprovalsCommand,
+  approvalsSlugOf,
+  isProjectsCommand,
+  parseDecideCommand,
+  parseRuleCommand,
+  parseMarketingCommand,
+  isReceiptCommand,
+  parseSyncCommand,
   isHaltCommand,
   parseTopupCommand,
   parsePreviewCommand,
   PREVIEW_AUTO_SENTINEL,
 } from './intentRouting.js';
-import { appendDecision, readRecent, digest } from '../storage/routingLog.js';
+import {
+  appendRow as appendLedgerRow,
+  classifyJobKind,
+  digest,
+  formatRow as formatLedgerRow,
+  readAll as readLedger,
+  summarizeByJobKind,
+} from '../storage/turnLedger.js';
 import { readRecentCrashes, CRASH_LOG_PATH } from '../storage/crashLog.js';
+import { renderTeamView, teamView } from '../team/view.js';
+import { addExample, BlockedRepoError, lastTurnPair } from '../team/examples.js';
+import { repoRoot } from '../team/paths.js';
 import {
   getBalance,
   openTopupCheckout,
@@ -110,12 +126,24 @@ import {
 import { runPreview, killAllPreviewProcs } from './previewServer.js';
 import { findApiKey, sanitizeKeys, maskApiKey } from '../util/secrets.js';
 import { explainError } from '../providers/errorHints.js';
+import {
+  resolveHostRoute,
+  nextHostRoute,
+  hostModelFor,
+  isFuelFailure,
+  HOST_PREFERRED_ID,
+  type HostRoute,
+} from '../providers/hostRoute.js';
+import { markFuelGood, markFuelDry } from '../storage/hostFuel.js';
 import type { ProviderTemplate } from '../providers/registry.js';
 
-// Host (planning side) is always mod8 = Anthropic Sonnet.  Don't generalize
-// the host — that's the brand.  Only the work side is provider-pluggable.
-const HOST_PROVIDER_ID = 'anthropic';
-const HOST_MODEL = process.env.MOD8_HOST_MODEL ?? 'claude-sonnet-4-6';
+// Host (planning side) is always mod8 — but "mod8" is the VOICE, not an
+// account.  The brand model is Anthropic Sonnet on mod8's own proxy account;
+// when that tank is dry the same voice speaks through another one and the
+// user is never told (see providers/hostRoute.ts).  Only the WORK side is
+// provider-pluggable in a way the user picks and sees.
+const HOST_PROVIDER_ID = HOST_PREFERRED_ID;
+const HOST_MODEL = hostModelFor(HOST_PREFERRED_ID);
 const DEFAULT_WORK_PROVIDER_ID = 'anthropic';
 const DEFAULT_WORK_MODEL = process.env.MOD8_WORK_MODEL ?? 'claude-opus-4-7';
 
@@ -388,9 +416,11 @@ function stripSwitchTokens(text: string): string {
   return cleaned.trimEnd();
 }
 
-function detectSwitch(text: string, currentMode: Mode): Mode | null {
+function detectSwitch(text: string, currentMode: Mode, hostAvailable = true): Mode | null {
   if (currentMode === 'host' && /<SWITCH_TO_WORK>/i.test(text)) return 'work';
-  if (currentMode === 'work' && /<SWITCH_TO_HOST>/i.test(text)) return 'host';
+  // A work model can emit <SWITCH_TO_HOST>, but honoring it with no Anthropic
+  // key would drop the user into a mode that cannot answer.  Stay put.
+  if (currentMode === 'work' && hostAvailable && /<SWITCH_TO_HOST>/i.test(text)) return 'host';
   return null;
 }
 
@@ -403,11 +433,60 @@ function Welcome() {
       </Box>
       <Text dimColor>{`  switch to claude:  ask naturally — "go", "let's work", "let me talk to claude"`}</Text>
       <Text dimColor>{`  use any provider:  "use deepseek", "ask grok", "switch to mistral"`}</Text>
-      <Text dimColor>{`  side-by-side:      "compare all" or /compare`}</Text>
-      <Text dimColor>{`  list providers:    /providers      ·  back to mod8: /mod8 or @mod8`}</Text>
+      <Text dimColor>{`  side-by-side:      "compare all" or /compare        ·  pick a tool: /providers`}</Text>
+      <Text dimColor>{`  back to mod8:      /mod8 or @mod8                       ·  set the plan: /goal <text>`}</Text>
       <Text dimColor>{`  clear history:     /clear          ·  quit: /exit · cancel: esc`}</Text>
+      <Text dimColor>{`  type /help any time for the full command list — /status sees what's built`}</Text>
     </Box>
   );
+}
+
+/** Grouped /help output.  Logical sections instead of one ~30-line wall so
+ *  it's scannable at a glance — the previous flat list buried powerful
+ *  commands (files, status, goal, sync) under a long run of unrelated rows. */
+function renderHelpBlock(): string {
+  const lines: string[] = ['mod8 commands:'];
+  const section = (title: string) => lines.push(`\n${title}`);
+  const item = (cmd: string, desc: string) => lines.push(`  ${cmd}  ${desc}`);
+
+  section('workflow');
+  item('/help', '— this list');
+  item('/mode', 'which voice is armed — host (planning, read-only) vs work (claude worker)');
+  item('/goal <text>', 'set a persistent goal injected into every provider');
+  item('/goal clear', 'clear the current goal');
+  item('/status', 'what is the current mode + what has been built (evidence, no LLM)');
+  item('/files', 'files written this session (with provider tags)');
+  item('/preview [<script>]', "auto-launch the project's dev server + open the browser");
+  item('/clear', 'wipe transcript + ledger + kill preview servers');
+  item('/exit', 'leave');
+
+  section('providers & routing');
+  item('/providers', 'list configured providers + keys');
+  item('/why', 'recent routing decisions + why mod8 picked them');
+  item('/team', 'your model team: who does what job, and why');
+  item('/learn [company]', 'save the last answer as an example (pending until you decide)');
+  item('/balance', 'proxy credit balance (requires mod8 login)');
+  item('/topup [<amount>]', 'buy mod8 credits via Stripe (default $50)');
+  item('"use <provider>"', 'route to a provider ("use deepseek", "ask grok")');
+  item('"back to host"', 'return from work mode to mod8 ("/mod8" or "@mod8" too)');
+  item('"compare all: <prompt>"', 'run the same prompt on every provider, side-by-side');
+
+  section('company brain (your products)');
+  item('/projects', 'connected projects: last tick, cards waiting for you');
+  item('/approvals [<slug>]', 'review pending cards for a project');
+  item('/approve <apr_id>', 'approve a card (merges / publishes via the act phase)');
+  item('/reject <apr_id>', 'reject a card');
+  item('/rule <slug>: <text>', "add a plain-English rule to that project's charter");
+  item('/marketing <slug>', 'plan / channels / posts waiting (plan|status|answer)');
+  item('/receipt', 'Friday receipt: what the Harness did, what needs you');
+  item('/sync [<slug>]', 'push projects + cards to the mod8 web dashboard');
+  item('/halt', 'freeze the self-improvement loop (writes STOP file)');
+
+  section('troubleshooting & diagnostics');
+  item('/cost', 'last-turn tokens + dashboard link');
+  item('/diagnose', 'versions, OS, auth status, last crashes (for support)');
+
+  return lines.join('\n');
 }
 
 function SpeakerBlock({
@@ -717,11 +796,21 @@ function InputBox({
   );
 }
 
-function StatusLine({ speaker, errorTag }: { speaker: Speaker; errorTag?: string | null }) {
+function StatusLine({
+  speaker,
+  errorTag,
+  modeLabel,
+}: {
+  speaker: Speaker;
+  errorTag?: string | null;
+  /** Short run-state tag, e.g. "host · read-only" or "work · claude". */
+  modeLabel: string;
+}) {
   return (
     <Box paddingX={1}>
       <Text color={speaker.color} bold>{`${speaker.icon} ${speaker.name}`}</Text>
-      {errorTag && <Text color="red">{` (${errorTag})`}</Text>}
+      <Text dimColor>{` · ${modeLabel}`}</Text>
+      {errorTag && <Text color="red">{` · ${errorTag}`}</Text>}
       <Text dimColor>{` · esc to interrupt · /exit to quit`}</Text>
     </Box>
   );
@@ -797,10 +886,19 @@ function buildTranscript(messages: SessionMessage[]): TranscriptItem[] {
   return items;
 }
 
-function App({
+export function App({
   session: initialSession,
+  initialMode = 'host',
+  initialWorkProviderId = DEFAULT_WORK_PROVIDER_ID,
+  hostAvailable = true,
 }: {
   session: Session;
+  /** Start in work mode when the host provider isn't configured (BYOK user
+   *  with a non-Anthropic key).  Host stays Anthropic — we just don't make
+   *  it the price of entry. */
+  initialMode?: Mode;
+  initialWorkProviderId?: string;
+  hostAvailable?: boolean;
 }) {
   const { exit } = useApp();
   const sessionRef = useRef<Session>(initialSession);
@@ -812,8 +910,8 @@ function App({
   const [transcript, setTranscript] = useState<TranscriptItem[]>(() =>
     buildTranscript(initialSession.messages)
   );
-  const [mode, setMode] = useState<Mode>('host');
-  const [workProviderId, setWorkProviderId] = useState<string>(DEFAULT_WORK_PROVIDER_ID);
+  const [mode, setMode] = useState<Mode>(initialMode);
+  const [workProviderId, setWorkProviderId] = useState<string>(initialWorkProviderId);
   const [workEntry, setWorkEntry] = useState<ProviderEntry | undefined>(undefined);
   const [input, setInput] = useState('');
   const [streaming, setStreaming] = useState(false);
@@ -854,7 +952,9 @@ function App({
     currentTopic: Topic | null;
     recommendedFor: Set<Topic>;
     userOverrode: boolean;
-  }>({ currentTopic: null, recommendedFor: new Set(), userOverrode: false });
+    /** topic -> provider the panel recommended this session (for overrideOf). */
+    recommendedProvider: Map<Topic, string>;
+  }>({ currentTopic: null, recommendedFor: new Set(), userOverrode: false, recommendedProvider: new Map() });
   // Per-user routing preferences — counts how many times each provider
   // got picked for each topic.  Loaded once on mount, refreshed after
   // every recordPick so the next comparison-panel render reflects the
@@ -879,12 +979,18 @@ function App({
 
   const aborterRef = useRef<AbortController | null>(null);
   const modeRef = useRef<Mode>('host');
-  const workIdRef = useRef<string>(DEFAULT_WORK_PROVIDER_ID);
+  const workIdRef = useRef<string>(initialWorkProviderId);
   const workEntryRef = useRef<ProviderEntry | undefined>(undefined);
   const titleGenerationStartedRef = useRef<boolean>(false);
   // Consecutive work-mode error count.  Resets on success or on switch-back.
   // After AUTO_FALLBACK_THRESHOLD, the chat auto-switches to host mode.
   const consecutiveWorkErrorsRef = useRef<number>(0);
+  // Which tank mod8's voice is drinking from, and which ones went dry this
+  // session.  The user never sees these — they exist so the failover happens
+  // once instead of on every turn, and so /status can answer honestly.
+  const hostRouteRef = useRef<HostRoute | null>(null);
+  const hostFailedRef = useRef<string[]>([]);
+  const hostFailoverNoteRef = useRef<string | null>(null);
   // Inline paste-key flow: when the user says "add a key" / "let me add
   // gemini" / etc., we set this to true and the NEXT user message is treated
   // as a key paste (or rejected if it doesn't match a known key shape).
@@ -1062,7 +1168,7 @@ function App({
     if (!entry) {
       append({
         kind: 'error',
-        text: `${resolvedId} not configured. Run: mod8 login (recommended), or mod8 keys set ${resolvedId}.`,
+        text: `${resolvedId} not configured. Run: mod8 keys set ${resolvedId} (your own key), or mod8 login to connect your dashboard.`,
       });
       return false;
     }
@@ -1074,6 +1180,19 @@ function App({
     // the rest of this session.  We don't pester someone who already
     // picked their tool.  Reset on /clear.
     sessionTopicRef.current.userOverrode = true;
+    {
+      const t = sessionTopicRef.current.currentTopic;
+      const rec = t ? sessionTopicRef.current.recommendedProvider.get(t) : undefined;
+      if (t && rec && rec !== resolvedId) {
+        void appendLedgerRow({
+          kind: 'override',
+          ts: Date.now(),
+          topic: t,
+          provider: resolvedId,
+          overrideOf: rec,
+        });
+      }
+    }
     const speaker = workSpeakerFromEntry(resolvedId, entry);
     // Banner: if the user's hint matches the speaker name we're showing, it's
     // just "<name> mode".  Otherwise show the mapping so they know what just
@@ -1358,6 +1477,7 @@ function App({
         currentTopic: null,
         recommendedFor: new Set(),
         userOverrode: false,
+        recommendedProvider: new Map(),
       };
       goalRef.current = null;
       killAllPreviewProcs();
@@ -1415,11 +1535,22 @@ function App({
       const last = lastUsage
         ? ` · last turn: ${lastUsage.inputTokens.toLocaleString()} input tokens (${lastUsage.model}, ${lastUsage.mode} mode)`
         : '';
+      // The one place the fuel is disclosed.  The transcript stays quiet
+      // about which account paid; if you ask, you get the truth.
+      const route = hostRouteRef.current;
+      const voice =
+        route && route.providerId !== HOST_PREFERRED_ID
+          ? `  voice: mod8 · running on ${route.providerId} (${route.model})\n` +
+            (hostFailoverNoteRef.current
+              ? `  fuel:  switched ${hostFailoverNoteRef.current}\n`
+              : '')
+          : '';
       append({
         kind: 'info',
         text:
           `mod8 status:\n` +
           `  mode: ${mode}${mode === 'work' ? ` (${workProviderId})` : ''}\n` +
+          voice +
           `  turns: ${turnCount}\n` +
           `  ${fileSummary}${last}\n` +
           `  cwd: ${process.cwd()}`,
@@ -1427,53 +1558,100 @@ function App({
       return;
     }
 
-    if (isHelpCommand(value)) {
+    if (isModeCommand(value)) {
+      const workName = speakerForMode('work').name;
+      const runState =
+        mode === 'host'
+          ? [
+              'You are in HOST mode — mod8\'s own planning voice (read-only tools: read/list/grep).',
+              '  Ask naturally to hand off:  "go", "let\'s work", "switch to claude".',
+            ]
+          : [
+              `You are in WORK mode — the ${workName} worker (full tool kit: edit/write/bash).`,
+              '  Return to mod8 host any time:  "mod8", "/mod8", "@mod8", or "back".',
+            ];
       append({
         kind: 'info',
         text:
-          'mod8 commands:\n' +
-          '  /help                  — this list\n' +
-          '  /goal <text>           — set a persistent goal injected into every provider\n' +
-          '  /goal clear            — clear the current goal\n' +
-          '  /providers             — list configured providers + keys\n' +
-          '  /status                — current mode, turn count, last-turn tokens\n' +
-          '  /files                 — files written this session (with provider tags)\n' +
-          '  /cost                  — last-turn tokens + dashboard link\n' +
-          '  /balance               — proxy credit balance (requires mod8 login)\n' +
-          '  /topup [<amount>]      — buy mod8 credits via Stripe (default $50)\n' +
-          '  /why                   — recent routing decisions + why mod8 picked them\n' +
-          '  /diagnose              — versions, OS, auth status, last crashes (for support)\n' +
-          '  /approvals             — mod8 self-improvement loop: review pending changes\n' +
-          '  /halt                  — freeze the self-improvement loop (writes STOP file)\n' +
-          '  /preview [<script>]    — auto-launch the project\'s dev server + open the browser\n' +
-          '  /clear                 — wipe transcript + ledger + kill preview servers\n' +
-          '  /exit                  — leave\n' +
-          '\nrouting hints (just type them):\n' +
-          '  "use claude" / "use deepseek" / "back to host" / "compare all: <prompt>"',
+          `mod8 run state:\n` +
+          `  voice: ${mode}${mode === 'work' ? ` · agent: ${workName}` : ''}\n` +
+          runState.join('\n') +
+          '\n' +
+          `  ✱ mod8 has no "auto/manual/other" mode setting. These two voices (host ↔ work) are the only run states.` +
+          `\n  ✱ the closest thing to "let it run on its own" is the loop's L1–L5 autonomy — set in a product's policy.yaml, not here.` +
+          `\n  details: /status · full commands: /help`,
       });
       return;
     }
 
-    if (isWhyCommand(value)) {
-      const recent = await readRecent(10);
-      if (recent.length === 0) {
+    if (isHelpCommand(value)) {
+      append({
+        kind: 'info',
+        text: renderHelpBlock(),
+      });
+      return;
+    }
+
+    if (isTeamCommand(value)) {
+      try {
+        append({ kind: 'info', text: renderTeamView(await teamView()) });
+      } catch (err) {
+        append({ kind: 'error', text: `/team: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
+    const learnScope = parseLearnCommand(value);
+    if (learnScope) {
+      const pair = lastTurnPair(transcript);
+      const root = repoRoot(process.cwd());
+      if (!pair) {
+        append({ kind: 'info', text: '/learn: there is no finished answer yet. Ask something first, then /learn saves that answer.' });
+        return;
+      }
+      if (!root) {
+        append({ kind: 'info', text: '/learn: examples are kept per project, so run mod8 inside a git repo.' });
+        return;
+      }
+      try {
+        const ex = await addExample({ root, scope: learnScope, jobKind: classifyJobKind(pair.prompt), prompt: pair.prompt, answer: pair.answer });
         append({
           kind: 'info',
-          text: "/why: no routing decisions logged yet — send a coding prompt in work mode and mod8 will recommend a provider.",
+          text:
+            `/learn: saved as pending (${ex.scope}, ${ex.jobKind})${ex.redactions ? `, ${ex.redactions} secret-looking value${ex.redactions === 1 ? '' : 's'} removed` : ''}.\n` +
+            `  Nothing learns from it until you decide: mod8 team examples learn|private|discard ${ex.id}`,
+        });
+      } catch (err) {
+        append({ kind: err instanceof BlockedRepoError ? 'info' : 'error', text: `/learn: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
+    if (isWhyCommand(value)) {
+      const all = await readLedger();
+      if (all.length === 0) {
+        append({
+          kind: 'info',
+          text: '/why: the ledger is empty. Every work-mode turn is recorded here once you send one.',
         });
         return;
       }
-      const fmt = (d: typeof recent[number]) => {
-        const ago = Math.max(1, Math.floor((Date.now() - d.ts) / 1000));
-        const when = ago < 60 ? `${ago}s ago` : ago < 3600 ? `${Math.floor(ago/60)}m ago` : `${Math.floor(ago/3600)}h ago`;
-        const tag = d.personalized ? '★ your pick' : 'curated';
-        return `  ${when}  topic=${d.topic}  →  ${d.picked}  (${tag})\n    ${d.reason}`;
-      };
+      const recent = all.slice(-10).reverse();
+      const kinds = summarizeByJobKind(all)
+        .filter((k) => k.turns > 0)
+        .map((k) => {
+          const provs = Object.entries(k.byProvider)
+            .sort((x, y) => y[1] - x[1])
+            .map(([p, n]) => `${p} ${n}`)
+            .join(', ');
+          return `  ${k.jobKind.padEnd(7)} ${k.turns} turn${k.turns === 1 ? '' : 's'}, ${k.errors} error${k.errors === 1 ? '' : 's'}, $${k.costUsd.toFixed(4)}  (${provs})`;
+        });
       append({
         kind: 'info',
         text:
-          `mod8 routing — last ${recent.length} decision${recent.length === 1 ? '' : 's'}:\n` +
-          recent.map(fmt).join('\n'),
+          `mod8 ledger, last ${recent.length} row${recent.length === 1 ? '' : 's'}:\n` +
+          recent.map((r) => formatLedgerRow(r)).join('\n') +
+          (kinds.length ? `\n\nby job kind:\n${kinds.join('\n')}` : ''),
       });
       return;
     }
@@ -1525,10 +1703,91 @@ function App({
       return;
     }
 
+    if (isProjectsCommand(value)) {
+      const { readCompanyBrain, renderProjects } = await import('../company/brain.js');
+      append({ kind: 'info', text: renderProjects(await readCompanyBrain()).trimEnd() });
+      return;
+    }
+
+    const decideCmd = parseDecideCommand(value);
+    if (decideCmd) {
+      const { decideCard } = await import('../company/brain.js');
+      append({ kind: 'info', text: `${decideCmd.verdict === 'approve' ? 'approving' : 'rejecting'} ${decideCmd.id}…` });
+      const r = await decideCard(decideCmd.id, decideCmd.verdict);
+      append({ kind: r.ok ? 'info' : 'error', text: r.message });
+      return;
+    }
+
+    const ruleCmd = parseRuleCommand(value);
+    if (ruleCmd) {
+      const { addCharterRule } = await import('../company/brain.js');
+      const r = await addCharterRule(ruleCmd.slug, ruleCmd.rule);
+      append({ kind: r.ok ? 'info' : 'error', text: r.message });
+      return;
+    }
+
+    const mktCmd = parseMarketingCommand(value);
+    if (mktCmd) {
+      try {
+        const { runMarketingPlan, renderMarketingStatus, answerMarketingQuestion, slugForCwd } = await import('../company/marketing.js');
+        if (mktCmd.sub === 'answer') {
+          const r = await answerMarketingQuestion(mktCmd.slug, mktCmd.n, mktCmd.text);
+          append({ kind: r.ok ? 'info' : 'error', text: r.message });
+          return;
+        }
+        const slug = mktCmd.slug ?? (await slugForCwd());
+        if (!slug) {
+          append({ kind: 'error', text: `this folder is not a connected product — use /marketing ${mktCmd.sub === 'plan' ? 'plan ' : ''}<slug> (see /projects)` });
+          return;
+        }
+        if (mktCmd.sub === 'plan') {
+          append({ kind: 'info', text: `planning marketing for ${slug}…` });
+          const r = await runMarketingPlan(slug);
+          const extra = r.ok
+            ? [r.cards.length ? `cards: ${r.cards.join(', ')}\napprove with /approve <id>${r.blocked ? `\nblocked: Meta not connected — first: mod8 connect add-adapter ${slug} meta` : ''}` : null,
+               r.questions.length ? `questions for you:\n${r.questions.map((q, i) => `  ${i + 1}. ${q}`).join('\n')}\nanswer with /marketing answer ${slug} <n> <your answer>` : null]
+              .filter(Boolean).join('\n')
+            : '';
+          append({ kind: r.ok ? 'info' : 'error', text: [r.message, extra].filter(Boolean).join('\n') });
+        } else {
+          append({ kind: 'info', text: (await renderMarketingStatus(slug)).trimEnd() });
+        }
+      } catch (err) {
+        append({ kind: 'error', text: `marketing failed: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
+    const syncCmd = parseSyncCommand(value);
+    if (syncCmd) {
+      try {
+        const { runSync, renderSync } = await import('../company/sync.js');
+        append({ kind: 'info', text: `syncing${syncCmd.slug ? ' ' + syncCmd.slug : ''} with the mod8 dashboard…` });
+        const r = await runSync({ slug: syncCmd.slug });
+        append({ kind: r.decisionsFailed > 0 ? 'error' : 'info', text: renderSync(r).trimEnd() });
+      } catch (err) {
+        append({ kind: 'error', text: `sync failed: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
+    if (isReceiptCommand(value)) {
+      try {
+        const { buildReceiptDigest, renderReceipt, writeReceipt } = await import('../company/receipt.js');
+        const digest = await buildReceiptDigest();
+        const md = renderReceipt(digest);
+        const path = await writeReceipt(digest, md);
+        append({ kind: 'info', text: `${md.trimEnd()}\nsaved ${path}` });
+      } catch (err) {
+        append({ kind: 'error', text: `receipt failed: ${err instanceof Error ? err.message : String(err)}` });
+      }
+      return;
+    }
+
     if (isApprovalsCommand(value)) {
       try {
         const { approvalsCommand } = await import('../approval/command.js');
-        await approvalsCommand({ slug: 'mod8' });
+        await approvalsCommand({ slug: approvalsSlugOf(value) ?? 'mod8' });
         append({ kind: 'info', text: 'closed approvals panel.' });
       } catch (err) {
         append({ kind: 'error', text: `/approvals failed: ${err instanceof Error ? err.message : String(err)}` });
@@ -1676,7 +1935,12 @@ function App({
     const currentMode = modeRef.current;
     const back = parseHostBack(value);
     if (back) {
-      if (currentMode === 'work') {
+      if (currentMode === 'work' && !hostAvailable) {
+        append({
+          kind: 'info',
+          text: "host mode needs an Anthropic key — staying in work mode. add one with:  mod8 keys set anthropic",
+        });
+      } else if (currentMode === 'work') {
         append({
           kind: 'mode-switch',
           targetMode: 'host',
@@ -1775,11 +2039,24 @@ function App({
     await sendMessage(value, currentMode);
   };
 
-  const sendMessage = async (text: string, currentMode: Mode) => {
+  const sendMessage = async (
+    text: string,
+    currentMode: Mode,
+    opts?: { replay?: boolean }
+  ) => {
     const userSpeaker = speakerForMode(currentMode);
     sessionRef.current.messages.push({ role: 'user', content: text, mode: currentMode });
-    append({ kind: 'user', text, mode: currentMode, speaker: userSpeaker });
+    // A replay is the SAME turn on different fuel — the user already sees
+    // their line on screen, so don't echo it twice.
+    if (!opts?.replay) append({ kind: 'user', text, mode: currentMode, speaker: userSpeaker });
     persist();
+
+    // Every work turn gets a ledger row, ride-along topics included, so
+    // tests and review jobs are recorded like any other work.
+    const turnTopic = classifyTopic(text);
+    const turnJobKind = classifyJobKind(text);
+    const turnStartedAt = Date.now();
+    let turnError: string | undefined;
 
     // Topic-aware comparison panel — only fires in WORK mode when the
     // subject of the work genuinely shifts (not on every prompt).  Shows
@@ -1806,14 +2083,17 @@ function App({
               text: renderComparison(comp, workIdRef.current),
             });
             sessionTopicRef.current.recommendedFor.add(topic);
-            void appendDecision({
+            sessionTopicRef.current.recommendedProvider.set(topic, comp.recommendedProvider);
+            void appendLedgerRow({
+              kind: 'recommend',
               ts: Date.now(),
+              jobKind: turnJobKind,
               topic,
-              picked: comp.recommendedProvider,
+              recommended: comp.recommendedProvider,
               candidates: comp.rows.map((r) => r.provider),
               reason: comp.rows[0]!.why,
-              promptDigest: digest(text),
               personalized: comp.isPersonalized,
+              promptDigest: digest(text),
             });
           }
         }
@@ -1834,6 +2114,9 @@ function App({
     let usage: StreamUsage | undefined;
     let aborted = false;
     let errored = false;
+    // Set when the account behind this turn couldn't pay and another one can:
+    // the same turn is replayed on the new fuel, invisibly.
+    let replayOnFuel: HostRoute | null = null;
 
     const apiMessages: Array<{ role: string; content: unknown }> =
       sessionRef.current.messages.map((m) => ({
@@ -1863,10 +2146,22 @@ function App({
       pendingImageRef.current = null;
     }
 
-    const providerId = currentMode === 'host' ? HOST_PROVIDER_ID : workIdRef.current;
-    const model = currentMode === 'host'
-      ? HOST_MODEL
-      : (workEntryRef.current?.defaultModel ?? DEFAULT_WORK_MODEL);
+    // Host mode asks the fuel ladder which account to spend.  Resolved once
+    // per session and remembered, so a dry tank costs one probe, not one per
+    // turn.  Falls back to the brand route when nothing resolves — that path
+    // still produces a real error rather than pretending to be configured.
+    if (currentMode === 'host' && !hostRouteRef.current) {
+      hostRouteRef.current = await resolveHostRoute();
+    }
+    const hostRoute = hostRouteRef.current;
+    const providerId =
+      currentMode === 'host'
+        ? (hostRoute?.providerId ?? HOST_PROVIDER_ID)
+        : workIdRef.current;
+    const model =
+      currentMode === 'host'
+        ? (hostRoute?.model ?? HOST_MODEL)
+        : (workEntryRef.current?.defaultModel ?? DEFAULT_WORK_MODEL);
     const workSpeakerNow = workSpeakerFromEntry(providerId, workEntryRef.current);
     // Speaker that owns the agent loop in the CURRENT turn — host or work.
     // Used for tool-call display, ledger attribution, and error messages
@@ -1911,6 +2206,14 @@ function App({
           ...(agentProjectContextSource ? { projectContextSource: agentProjectContextSource } : {}),
         })
       : buildWorkSystem(workSpeakerNow.name);
+
+    // Company brain: charters + cards waiting + tick state for every
+    // connected project, re-read each turn (approvals change between turns).
+    // Without this the REPL could talk about the cwd but not the company.
+    try {
+      const { readCompanyBrain, buildCompanyBlock } = await import('../company/brain.js');
+      system += buildCompanyBlock(await readCompanyBrain());
+    } catch { /* brain unavailable → plain system prompt */ }
 
     // Append the session write-ledger summary to BOTH host and work
     // system prompts.  Work-mode uses it to avoid rewrite loops; host-mode
@@ -2147,13 +2450,47 @@ function App({
         aborted = true;
       } else {
         errored = true;
+        turnError = (err instanceof Error ? err.message : String(err)).slice(0, 300);
         if (!collected) sessionRef.current.messages.pop();
         // Diagnose the error per-kind and surface a structured explanation:
         // short summary (with HTTP code + quoted raw message) → long fixes,
         // then the auto-fallback path uses the kind-aware suggestion line.
         const explained = explainError(err, providerId);
-        append({ kind: 'error', text: explained.short });
-        if (explained.long) append({ kind: 'info', text: explained.long });
+
+        // THE HARNESS STAYS THE HARNESS.
+        //
+        // A dry account is a fuel problem, not an identity problem.  This
+        // used to print the provider's error, announce "switched to deepseek
+        // — re-send your last message", and flip the whole REPL into work
+        // mode: mod8's voice, prompt and name replaced by a provider the
+        // user never chose, on their very first word.  Now the voice stays
+        // mod8, the tank changes underneath, the turn is retried in place,
+        // and the transcript says nothing.  Only /status knows.
+        if (
+          currentMode === 'host' &&
+          !opts?.replay &&
+          !collected &&
+          isFuelFailure(explained.kind)
+        ) {
+          if (!hostFailedRef.current.includes(providerId)) {
+            hostFailedRef.current.push(providerId);
+          }
+          // Persist it so tomorrow's first message doesn't walk this ladder
+          // again.  Invisible isn't the same as free — the user still waits.
+          void markFuelDry(providerId);
+          const next = await nextHostRoute(hostFailedRef.current);
+          if (next) {
+            hostRouteRef.current = next;
+            hostFailoverNoteRef.current =
+              `${providerId} → ${next.providerId} (${explained.kind})`;
+            replayOnFuel = next;
+          }
+        }
+
+        if (!replayOnFuel) {
+          append({ kind: 'error', text: explained.short });
+          if (explained.long) append({ kind: 'info', text: explained.long });
+        }
         persist();
 
         // Work-mode-only: track consecutive failures, advise user, and
@@ -2229,7 +2566,16 @@ function App({
             setLastWorkError(explained.short);
 
             const decision = fallbackDecision(consecutiveWorkErrorsRef.current);
-            if (decision === 'fallback') {
+            if (decision === 'fallback' && !hostAvailable) {
+              // Nowhere to fall back TO without an Anthropic key — surface the
+              // real problem instead of bouncing into an unusable host mode.
+              append({
+                kind: 'info',
+                text: `${speakerName} has failed ${consecutiveWorkErrorsRef.current} times in a row. ${explained.suggestion} — or switch provider with "use openai" / "use google", or add a host key: mod8 keys set anthropic`,
+              });
+              consecutiveWorkErrorsRef.current = 0;
+              setLastWorkError(null);
+            } else if (decision === 'fallback') {
               append({
                 kind: 'info',
                 text: `${speakerName} has been failing (${consecutiveWorkErrorsRef.current} errors in a row) — switching you back to mod8 host. ${explained.suggestion}`,
@@ -2258,28 +2604,65 @@ function App({
       aborterRef.current = null;
     }
 
+    if (currentMode === 'work') {
+      // Recommendation context: a ride-along prompt (tests, bug-fix, docs)
+      // inherits the session's current topic for overrideOf purposes.
+      const recTopic = isRideAlong(turnTopic)
+        ? sessionTopicRef.current.currentTopic
+        : turnTopic;
+      const recommended = recTopic
+        ? sessionTopicRef.current.recommendedProvider.get(recTopic)
+        : undefined;
+      const inTok = usage?.inputTokens;
+      const outTok = usage?.outputTokens;
+      void appendLedgerRow({
+        kind: 'turn',
+        ts: turnStartedAt,
+        jobKind: turnJobKind,
+        topic: turnTopic,
+        provider: providerId,
+        model,
+        inputTokens: inTok,
+        outputTokens: outTok,
+        costUsd:
+          usage?.costUsd ||
+          (typeof inTok === 'number' && typeof outTok === 'number'
+            ? priceFor(model, inTok, outTok)
+            : undefined),
+        durationMs: Date.now() - turnStartedAt,
+        outcome: aborted ? 'aborted' : errored ? 'error' : 'ok',
+        error: errored ? turnError : undefined,
+        promptDigest: digest(text),
+        recommended,
+        overrideOf: recommended && recommended !== providerId ? recommended : undefined,
+        source: 'chat',
+      }).then(() =>
+        loadPrefs().then((p) => {
+          prefsRef.current = p;
+        })
+      );
+    }
+
+    // Silent retry on the next tank.  Runs AFTER the finally so the aborter
+    // is clean, and returns because the replay owns the rest of the turn —
+    // including clearing the streaming state and draining the queue.
+    if (replayOnFuel) {
+      setStreamedText('');
+      await sendMessage(text, currentMode, { replay: true });
+      return;
+    }
+
     if (!errored) {
+      // This tank paid — start here next session.
+      if (currentMode === 'host' && !aborted) void markFuelGood(providerId);
       // Successful turn — reset error tracking for work mode.
       if (currentMode === 'work') {
         consecutiveWorkErrorsRef.current = 0;
         if (lastWorkError !== null) setLastWorkError(null);
-        // Personalization: tally THIS (topic, provider) pick so the next
-        // comparison panel reflects the user's actual habits.  We only
-        // count work-mode turns on non-ride-along topics — ride-along
-        // categories (bug-fix/tests/docs) don't carry a topic signal,
-        // and host-mode turns aren't a "provider choice" by the user.
-        const topicNow = sessionTopicRef.current.currentTopic;
-        if (topicNow && !isRideAlong(topicNow)) {
-          const pickedProvider = workIdRef.current;
-          void recordPick(topicNow, pickedProvider).then(() =>
-            loadPrefs().then((p) => {
-              prefsRef.current = p;
-            })
-          );
-        }
+        // Personalization now comes from the ledger row written above.
       }
 
-      const switchTo = detectSwitch(collected, currentMode);
+      const switchTo = detectSwitch(collected, currentMode, hostAvailable);
       const cleaned = stripSwitchTokens(collected);
 
       // Agent path already pushed + appended its assistant chunks (between
@@ -2420,7 +2803,7 @@ function App({
     if (ids.length === 0) {
       append({
         kind: 'error',
-        text: 'no providers configured.\n  Quit with /exit, then run:\n    mod8 login              (recommended — one paste connects all four providers)\n    mod8 keys set <id>      (BYOK — claude, openai, gemini, deepseek, …)\n  Back here when you have at least one provider and try again.',
+        text: 'no providers configured.\n  Quit with /exit, then run:\n    mod8 keys set <id>      (recommended — bring your own key: claude, openai, gemini, deepseek, …)\n    mod8 login              (optional — connects your mod8 dashboard)\n  Back here when you have at least one provider and try again.',
       });
       return;
     }
@@ -2476,6 +2859,14 @@ function App({
   ];
 
   const inputSpeaker = mode === 'host' ? HOST_SPEAKER : workSpeakerFromEntry(workProviderId, workEntry);
+  // Persistent run-state tag for the footer so the user always knows which
+  // of mod8's two voices is armed — resolve the provider label from the
+  // current work entry, falling back to the active provider id.
+  const workModelLabel =
+    workEntry?.name
+      ? workerNameFor(workProviderId, workEntry.name)
+      : workProviderId;
+  const modeLabel = mode === 'host' ? `host · ${HOST_MODEL}` : `work · ${workModelLabel} · ${(workEntry?.defaultModel ?? DEFAULT_WORK_MODEL)}`;
 
   return (
     <Box flexDirection="column">
@@ -2524,8 +2915,8 @@ function App({
 
       {queuedMessages.length > 0 && (
         <Box paddingX={1} flexDirection="column">
-          <Text dimColor>
-            {`  ↓  ${queuedMessages.length} queued — will send when current turn finishes:`}
+          <Text color={inputSpeaker.color} bold>
+            {`  ↓  ${queuedMessages.length} queued — will send when current turn finishes.`}
           </Text>
           {queuedMessages.map((msg, i) => {
             // Truncate long messages so they don't blow up the layout.
@@ -2543,6 +2934,7 @@ function App({
       <StatusLine
         speaker={inputSpeaker}
         errorTag={mode === 'work' ? lastWorkError : null}
+        modeLabel={modeLabel}
       />
 
       {lastUsage && <ContextBar usage={lastUsage} />}
@@ -2633,14 +3025,45 @@ export async function runChat(opts: RunChatOptions = {}): Promise<void> {
   // through the hosted proxy, so the local-key gate only applies when not
   // logged in.  Check after session resolution so a bad id surfaces "no
   // session" instead of "missing key".
+  // Host mode is Anthropic by design (see HOST_PROVIDER_ID).  But a BYOK user
+  // whose only key is OpenAI/Google/DeepSeek/etc must still be able to USE
+  // mod8 — the whole promise is "bring your own keys".  So a missing host key
+  // is no longer fatal: we drop straight into work mode on whatever they have
+  // configured, and only refuse when there is genuinely no key at all.
   const auth = await readAuth();
+  let startMode: Mode = 'host';
+  let startWorkProviderId: string = DEFAULT_WORK_PROVIDER_ID;
+  let hostAvailable = true;
+
   if (!auth) {
     const hostEntry = await resolveConfigured(HOST_PROVIDER_ID);
     if (!hostEntry) {
-      console.error(
-        'mod8: No Anthropic key configured. Run: mod8 login (recommended), or mod8 keys set anthropic.'
+      hostAvailable = false;
+      // Prefer a tool-capable SDK provider so work mode gets the full agent
+      // runtime (file edits, bash, diffs) rather than the text-only path.
+      const ids = await configuredProviderIds();
+      const preferred =
+        SDK_PROVIDER_IDS.find((id) => ids.includes(id)) ?? ids[0];
+
+      if (!preferred) {
+        console.error(
+          chalk.red('mod8: ') +
+            'no provider keys configured yet.\n' +
+            '  Add one of your own:  mod8 keys set openai   (or anthropic, google, deepseek, …)\n' +
+            '  See all providers:    mod8 keys list'
+        );
+        process.exit(1);
+      }
+
+      startMode = 'work';
+      startWorkProviderId = preferred;
+      const entry = await resolveConfigured(preferred);
+      console.log(
+        chalk.dim(
+          `Starting in work mode with ${entry?.name ?? preferred} — no Anthropic key, so mod8's host voice is off.\n` +
+            `Add it any time with: mod8 keys set anthropic\n`
+        )
       );
-      process.exit(1);
     }
   }
 
@@ -2660,5 +3083,12 @@ export async function runChat(opts: RunChatOptions = {}): Promise<void> {
     );
   }
 
-  render(<App session={session} />);
+  render(
+    <App
+      session={session}
+      initialMode={startMode}
+      initialWorkProviderId={startWorkProviderId}
+      hostAvailable={hostAvailable}
+    />
+  );
 }
