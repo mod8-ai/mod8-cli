@@ -479,6 +479,99 @@ function renderHelpBlock(): string {
   return lines.join('\n');
 }
 
+/** Slash-command index for the in-input completion menu.  `run` is the
+ *  exact text to place in the input when the user picks it (arg-taking
+ *  commands end with a trailing space so the user keeps typing).  Kept in
+ *  one place so the menu and future surfaces can't drift. */
+const SLASH_COMMANDS: ReadonlyArray<{ run: string; desc: string }> = [
+  { run: '/help', desc: 'full command list' },
+  { run: '/mode', desc: 'which voice is armed (host | work)' },
+  { run: '/status', desc: 'mode + what has been built' },
+  { run: '/files', desc: 'files written this session' },
+  { run: '/goal ', desc: "set a persistent goal (e.g. /goal fix the nav)" },
+  { run: '/preview ', desc: 'launch dev server + open browser' },
+  { run: '/clear', desc: 'wipe transcript + ledger' },
+  { run: '/providers', desc: 'list configured providers' },
+  { run: '/compare', desc: 'run one prompt on every provider' },
+  { run: '/why', desc: 'recent routing decisions' },
+  { run: '/balance', desc: 'proxy credit balance' },
+  { run: '/topup ', desc: 'buy mod8 credits' },
+  { run: '/cost', desc: 'last-turn tokens' },
+  { run: '/projects', desc: 'products + cards waiting' },
+  { run: '/approvals ', desc: 'review cards for a project' },
+  { run: '/approve ', desc: 'approve a card' },
+  { run: '/reject ', desc: 'reject a card' },
+  { run: '/rule ', desc: 'add a charter rule' },
+  { run: '/marketing ', desc: 'plan / status for a project' },
+  { run: '/receipt', desc: 'Friday receipt: what the harness did' },
+  { run: '/sync ', desc: 'push projects + cards to dashboard' },
+  { run: '/halt', desc: 'freeze the loop' },
+  { run: '/diagnose', desc: 'versions + auth + crashes' },
+  { run: '/exit', desc: 'leave' },
+];
+
+/** Live comma of slash commands.  Opens once the user types `/` and a few
+ *  letters (no spaces yet — typing an arg closes the menu so it never
+ *  hijacks a real message).  Up/Down move; Tab completes into the input;
+ *  Enter runs through the normal submit path unchanged. */
+function SlashMenu({
+  speaker,
+  value,
+  onPick,
+}: {
+  speaker: Speaker;
+  value: string;
+  onPick: (text: string) => void;
+}) {
+  // Only active while the buffer is letters-after-a-slash: completion is the
+  // useful moment.  A space (arg) or punctuation closes it.
+  const letters = value.slice(1);
+  const matches =
+    value.startsWith('/') && /^[a-zA-Z]+$/.test(letters)
+      ? SLASH_COMMANDS.filter((c) => c.run.startsWith(value)).slice(0, 6)
+      : [];
+  const [index, setIndex] = useState(0);
+  const indexRef = useRef(0);
+  const setIdx = (n: number) => {
+    indexRef.current = n;
+    setIndex(n);
+  };
+  useEffect(() => {
+    indexRef.current = 0;
+    setIndex(0);
+  }, [value]);
+  useInput(
+    (_input, key) => {
+      if (matches.length === 0) return;
+      const n = matches.length;
+      if (key.upArrow) {
+        setIdx((indexRef.current - 1 + n) % n);
+      } else if (key.downArrow) {
+        setIdx((indexRef.current + 1) % n);
+      } else if (key.tab) {
+        onPick(matches[indexRef.current]!.run);
+      } else if (key.shift && key.tab) {
+        setIdx((indexRef.current - 1 + n) % n);
+      }
+    },
+    { isActive: matches.length > 0 }
+  );
+  if (matches.length === 0) return null;
+  return (
+    <Box flexDirection="column" marginBottom={1} paddingX={1}>
+      {matches.map((c, i) => (
+        <Box key={c.run}>
+          <Text color={i === index ? speaker.color : undefined} bold={i === index}>
+            {i === index ? '  › ' : '    '}{c.run}
+          </Text>
+          <Text dimColor>{`   ${c.desc}`}</Text>
+        </Box>
+      ))}
+      <Text dimColor>{`  ↑↓ choose · Tab complete · type more to filter`}</Text>
+    </Box>
+  );
+}
+
 function SpeakerBlock({
   speaker,
   body,
@@ -2763,7 +2856,14 @@ export function App({
     workEntry?.name
       ? workerNameFor(workProviderId, workEntry.name)
       : workProviderId;
-  const modeLabel = mode === 'host' ? `host · ${HOST_MODEL}` : `work · ${workModelLabel} · ${(workEntry?.defaultModel ?? DEFAULT_WORK_MODEL)}`;
+  // Persistent run-state tag for the footer so the user always knows which
+  // of mod8's two voices is armed.  Deliberately model-agnostic: the UI
+  // never prints a model name (branding test forbids /claude-(sonnet|opus|haiku)/),
+  // so we label the VOICE + what it can DO, not the engine underneath.
+  const modeLabel =
+    mode === 'host'
+      ? `host · mod8 planning · read-only`
+      : `work · ${workModelLabel} agent`;
 
   return (
     <Box flexDirection="column">
@@ -2799,6 +2899,8 @@ export function App({
       {streaming && !activeTool && (
         <ThinkingIndicator speaker={inputSpeaker} startedAt={streamStart} />
       )}
+
+      <SlashMenu speaker={inputSpeaker} value={input} onPick={setInput} />
 
       <Box marginTop={1}>
         <InputBox
