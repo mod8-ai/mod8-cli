@@ -9,10 +9,15 @@
  *   What counts    commits reachable from the main branch (origin/HEAD, else
  *                  HEAD), not merges, written by this developer (git
  *                  user.email), small enough to read (diff ≤ 40 KB).
- *   The request    what the developer typed to Claude Code in that repo
- *                  between the previous commit and this one (if that source
- *                  is on); otherwise the commit message.
+ *   The request    what the developer typed to Claude Code for this commit:
+ *                  the conversation whose `git commit` made it (any folder,
+ *                  worktrees too), typed messages since the previous commit
+ *                  there.  Fallback: prompts typed in this repo just before.
+ *                  No real request found → no example (a commit message as
+ *                  the request only teaches a model to copy the summary).
  *   The answer     the commit itself (message + diff), scrubbed of secrets.
+ *                  A big commit keeps the files that fit (≤ 40 KB) and names
+ *                  the ones left out.
  *   Result         a PENDING example: nothing is learned until the developer
  *                  says `learn` on it (`mod8 team examples`).  Company
  *                  examples still wait for an admin.
@@ -24,8 +29,9 @@
 
 import { execFileSync } from 'node:child_process';
 import { readHistory } from '../claudecode/reader.js';
+import { findRequests, isSubstantive } from '../claudecode/sessions.js';
 import { readAll, type TurnRow } from '../storage/turnLedger.js';
-import { addExample, type Scope } from './examples.js';
+import { addExample, decideExample, listExamples, type Scope } from './examples.js';
 import { isBlockedRepo, loadTeam, readJson, repoKey, saveTeam, teamDir, writeJson, type TeamConfig } from './paths.js';
 
 export type Consent = 'on' | 'off' | 'unset';
@@ -148,13 +154,16 @@ export function jobKindFor(files: string[]): 'tests' | 'code' | null {
 
 // ── seen commits + kept counts ──────────────────────────────────────
 
-interface Learned { v: 1; shas: string[]; kept: Record<string, { checked: number; kept: number }>; turns: number[] }
+interface Learned { v: 1; learner?: number; shas: string[]; kept: Record<string, { checked: number; kept: number }>; turns: number[] }
+
+/** Bump when the learner gets better, so commits it skipped are read again. */
+export const LEARNER_VERSION = 2;
 
 const learnedPath = (key: string) => teamDir('learned', `${key}.json`);
 
 async function loadLearned(key: string): Promise<Learned> {
   const l = await readJson<Partial<Learned>>(learnedPath(key), {});
-  return { v: 1, shas: l.shas ?? [], kept: l.kept ?? {}, turns: l.turns ?? [] };
+  return { v: 1, learner: l.learner ?? 1, shas: l.shas ?? [], kept: l.kept ?? {}, turns: l.turns ?? [] };
 }
 
 export const KEPT_WINDOW_MS = 2 * 60 * 60 * 1000;
@@ -188,12 +197,36 @@ export interface LearnResult {
   repo: string;
   scope: Scope;
   scanned: number;
-  added: Array<{ id: string; jobKind: string; subject: string; from: 'claude-code' | 'commit-message'; redactions: number }>;
+  added: Array<{ id: string; jobKind: string; subject: string; from: 'claude-code'; redactions: number; leftOut: number }>;
+  /** Pending examples from the old learner whose request was only the commit message. */
+  discarded: number;
   skipped: Array<{ sha: string; why: string }>;
   kept: Record<string, { checked: number; kept: number }>;
 }
 
 export const MAX_DIFF_BYTES = 40_000;
+
+/** The commit's diff, file by file, keeping what fits in MAX_DIFF_BYTES.
+ *  Source files go before tests; a file too big on its own is left out. */
+export function pickFiles(root: string, sha: string, files: string[]): { diff: string; leftOut: string[] } {
+  const parts: Array<{ f: string; d: string }> = [];
+  const leftOut: string[] = [];
+  for (const f of files) {
+    let d = '';
+    try { d = git(root, ['show', '--no-color', '--format=', sha, '--', f], 4 * MAX_DIFF_BYTES); } catch { leftOut.push(f); continue; }
+    if (!d.trim()) continue;
+    if (Buffer.byteLength(d) > MAX_DIFF_BYTES) leftOut.push(f); else parts.push({ f, d });
+  }
+  parts.sort((x, y) => Number(TEST_FILE.test(x.f)) - Number(TEST_FILE.test(y.f)));
+  let used = 0;
+  const out: string[] = [];
+  for (const p of parts) {
+    const n = Buffer.byteLength(p.d);
+    if (used + n > MAX_DIFF_BYTES) { leftOut.push(p.f); continue; }
+    out.push(p.d); used += n;
+  }
+  return { diff: out.join(''), leftOut };
+}
 
 export async function learnFromRepo(input: { root: string; scope: Scope; sinceMs?: number; max?: number; now?: number }): Promise<LearnResult> {
   const now = input.now ?? Date.now();
@@ -206,13 +239,25 @@ export async function learnFromRepo(input: { root: string; scope: Scope; sinceMs
 
   const key = repoKey(input.root);
   const seen = await loadLearned(key);
+  const res: LearnResult = { repo: input.root, scope: input.scope, scanned: 0, added: [], skipped: [], kept: {}, discarded: 0 };
+  if ((seen.learner ?? 1) < LEARNER_VERSION) {
+    // The old learner saved "commit message → commit" pairs and skipped big
+    // commits.  Drop those weak pending examples and read every commit again.
+    for (const e of await listExamples({ scope: input.scope, state: 'pending', repoKey: key })) {
+      if (e.taskId?.startsWith('commit:') && e.answer.startsWith(e.prompt.trim())) { await decideExample(e.id, 'discard'); res.discarded++; }
+    }
+    const keep = new Set((await listExamples({ repoKey: key })).filter((e) => e.state !== 'discarded').map((e) => e.taskId?.replace(/^commit:/, '') ?? ''));
+    seen.shas = seen.shas.filter((sha) => keep.has(sha.slice(0, 12)));
+    seen.learner = LEARNER_VERSION;
+  }
   const max = input.max ?? 20;
   const since = input.sinceMs ?? now - 30 * 24 * 3600 * 1000;
   const email = tryGit(input.root, ['config', 'user.email']) ?? undefined;
   const commits = keptCommits(input.root, { sinceMs: since, email, max });
+  res.scanned = commits.length;
+  const fresh = commits.filter((c) => !seen.shas.includes(c.sha));
+  const requests = l.sources.claudeCode ? await findRequests(fresh) : new Map();
   const history = l.sources.claudeCode ? await readHistory({ since, project: input.root }) : [];
-
-  const res: LearnResult = { repo: input.root, scope: input.scope, scanned: commits.length, added: [], skipped: [], kept: {} };
 
   // oldest first, so "since the previous commit" is easy
   const ordered = [...commits].reverse();
@@ -221,19 +266,25 @@ export async function learnFromRepo(input: { root: string; scope: Scope; sinceMs
     if (seen.shas.includes(cm.sha)) continue;
     const kind = jobKindFor(cm.files);
     if (!kind) { res.skipped.push({ sha: cm.sha, why: 'only lock files or build output' }); seen.shas.push(cm.sha); continue; }
-    let diff: string;
-    try { diff = git(input.root, ['show', '--no-color', '--format=', cm.sha, '--', ...cm.files.filter((f) => !NOISE_FILE.test(f))], 4 * MAX_DIFF_BYTES); }
-    catch { res.skipped.push({ sha: cm.sha, why: 'change too big to read' }); seen.shas.push(cm.sha); continue; }
-    if (!diff.trim()) { res.skipped.push({ sha: cm.sha, why: 'empty change' }); seen.shas.push(cm.sha); continue; }
-    if (Buffer.byteLength(diff) > MAX_DIFF_BYTES) { res.skipped.push({ sha: cm.sha, why: `change too big (${Math.round(Buffer.byteLength(diff) / 1000)} KB, max ${MAX_DIFF_BYTES / 1000} KB)` }); seen.shas.push(cm.sha); continue; }
 
     const prev = i > 0 ? ordered[i - 1]!.ts : cm.ts - 6 * 3600 * 1000;
-    const asked = history.filter((h) => h.ts > prev && h.ts <= cm.ts).slice(-3).map((h) => h.text.trim()).filter((s) => s.length > 3);
-    const from: 'claude-code' | 'commit-message' = asked.length ? 'claude-code' : 'commit-message';
-    const prompt = asked.length ? asked.join('\n\n') : [cm.subject, cm.body].filter(Boolean).join('\n\n');
-    const answer = `${cm.subject}${cm.body ? '\n\n' + cm.body : ''}\n\n${diff}`;
+    const found = requests.get(cm.sha);
+    const asked = found ? found.messages
+      : history.filter((h) => h.ts > prev && h.ts <= cm.ts).slice(-3).map((h) => h.text.trim()).filter((t) => t.length > 3);
+    if (!asked.some(isSubstantive)) {
+      // Not marked seen: the conversation may still turn up (other folder, later run).
+      res.skipped.push({ sha: cm.sha, why: asked.length ? 'only short replies typed ("go", "yes"), no request to learn from' : 'no Claude Code request found for it' });
+      continue;
+    }
+
+    const picked = pickFiles(input.root, cm.sha, cm.files.filter((f) => !NOISE_FILE.test(f)));
+    if (!picked.diff.trim()) { res.skipped.push({ sha: cm.sha, why: picked.leftOut.length ? `every file is over ${MAX_DIFF_BYTES / 1000} KB` : 'empty change' }); seen.shas.push(cm.sha); continue; }
+
+    const prompt = asked.join('\n\n');
+    const note = picked.leftOut.length ? `\n\n(Also changed, too big to show: ${picked.leftOut.join(', ')})` : '';
+    const answer = `${cm.subject}${cm.body ? '\n\n' + cm.body : ''}\n\n${picked.diff}${note}`;
     const ex = await addExample({ root: input.root, scope: input.scope, jobKind: kind, prompt, answer, taskId: `commit:${cm.sha.slice(0, 12)}` });
-    res.added.push({ id: ex.id, jobKind: kind, subject: cm.subject, from, redactions: ex.redactions });
+    res.added.push({ id: ex.id, jobKind: kind, subject: cm.subject, from: 'claude-code', redactions: ex.redactions, leftOut: picked.leftOut.length });
     seen.shas.push(cm.sha);
   }
 
@@ -275,7 +326,8 @@ export function renderLearn(r: LearnResult): string {
   const L: string[] = [];
   L.push(`${r.scope} · looked at ${r.scanned} of your kept commit${r.scanned === 1 ? '' : 's'}`);
   if (!r.added.length) L.push('  nothing new to learn from');
-  for (const a of r.added) L.push(`  + ${a.id} [${a.jobKind}] ${a.subject.slice(0, 70)}  (request from ${a.from === 'claude-code' ? 'Claude Code' : 'commit message'}${a.redactions ? `, ${a.redactions} secret${a.redactions === 1 ? '' : 's'} removed` : ''})`);
+  if (r.discarded) L.push(`  removed ${r.discarded} weak example${r.discarded === 1 ? '' : 's'} from before (the request was only the commit message)`);
+  for (const a of r.added) L.push(`  + ${a.id} [${a.jobKind}] ${a.subject.slice(0, 70)}  (your request from Claude Code${a.leftOut ? `, ${a.leftOut} big file${a.leftOut === 1 ? '' : 's'} left out` : ''}${a.redactions ? `, ${a.redactions} secret${a.redactions === 1 ? '' : 's'} removed` : ''})`);
   for (const s of r.skipped.slice(0, 5)) L.push(`  - skipped ${s.sha.slice(0, 7)}: ${s.why}`);
   if (r.skipped.length > 5) L.push(`  - and ${r.skipped.length - 5} more skipped`);
   const k = Object.entries(r.kept);

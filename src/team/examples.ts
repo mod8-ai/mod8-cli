@@ -61,14 +61,25 @@ const SCRUB_RES: Array<[RegExp, string]> = [
   [/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[email removed]'],
 ];
 
+/** The "NAME=value" rules: only a literal that looks like a key is removed,
+ *  never code such as `access_token=${creds.token}` or `token: string`. */
+const NAMED_VALUE = new Set([SCRUB_RES[8]![0], SCRUB_RES[9]![0]]);
+export function looksSecret(value: string): boolean {
+  const v = value.trim().replace(/^["'`]|["'`;,)]+$/g, '');
+  if (/^[$({[<]|\$\{|^(process|import|req|env|creds|config|this|args|opts|options)\b/.test(v)) return false;
+  if (/^[A-Za-z_][A-Za-z0-9_.]*(\(\))?$/.test(v) && !/\d/.test(v)) return false; // a name, a type, a call
+  return v.length >= 8 && /\d/.test(v) && /[A-Za-z]/.test(v) || /^["'][^"']{12,}["']/.test(value.trim());
+}
+
 export function scrub(text: string): { text: string; redactions: number } {
   let n = 0;
   let out = sanitizeKeys(text);
   n += (out.match(/…/g)?.length ?? 0) - (text.match(/…/g)?.length ?? 0);
   for (const [re, rep] of SCRUB_RES) {
     out = out.replace(re, (...args) => {
-      n++;
       const m = args[0] as string;
+      if (NAMED_VALUE.has(re) && !looksSecret(m.replace(/^[^=:]*[=:]\s*/, ''))) return m;
+      n++;
       return m.replace(re, rep);
     });
   }
