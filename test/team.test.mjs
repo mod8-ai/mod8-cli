@@ -7,6 +7,7 @@ import { execFileSync } from 'child_process';
 
 const sandbox = await fs.mkdtemp(join(tmpdir(), 'mod8-team-test-'));
 process.env.MOD8_CONFIG_DIR = sandbox;
+const realFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error('no network in tests'); };
 
 const { runExperiment, renderExperiment } = await import('../dist/team/experiment.js');
@@ -82,6 +83,44 @@ const simLine = specialistLine({ name: 'sim', model: 'stub-probe', status: 'simu
 check(!/refused/i.test(simLine) && /simulation only/.test(simLine), 'simulation stub never reads "refused" next to VALIDATED', simLine);
 const offLine = specialistLine({ name: 'm', model: 'q', status: 'not-validated', enabledFor: [], verdict: 'NOT VALIDATED: below the baseline on every job kind (0 external calls)' });
 check(!/refused/i.test(offLine) && !/ VALIDATED for/.test(offLine), 'not-validated line is consistent', offLine);
+
+// ── 5. free models: download on add, upgrade only when better ─────
+{
+  const { upgradeWins, ensureModel, passedJobs } = await import('../dist/team/specialist.js');
+  const v = (pass, kinds) => ({ at: 0, simulated: false, repo: 'r', head: 'h', unseen: 4, externalCalls: 0, blockedCalls: 0, examplesUsed: 0, leaks: [], byKind: { tests: { specialist: pass, baseline: 1, jobs: 4, enabled: kinds > 0 }, review: { specialist: 0, baseline: 0, jobs: 0, enabled: kinds > 1 } }, baselineMember: 'mock/claude', verdict: 'x' });
+  const cfg = (pass, kinds, status = 'validated') => ({ name: 'a', endpoint: 'http://127.0.0.1:1/v1', model: 'm', createdAt: 0, status, enabledFor: kinds ? ['tests'] : [], validation: v(pass, kinds) });
+  check(passedJobs(v(3, 1)) === 3, 'passed jobs counted');
+  check(upgradeWins(cfg(2, 1), cfg(3, 1)), 'better model wins');
+  check(upgradeWins(cfg(2, 1), cfg(2, 1)), 'equal model wins, newer');
+  check(!upgradeWins(cfg(3, 1), cfg(2, 1)), 'worse model loses');
+  check(!upgradeWins(cfg(1, 1), cfg(4, 0, 'not-validated')), 'not validated never wins');
+  const leaky = cfg(4, 1); leaky.validation.leaks = ['x'];
+  check(!upgradeWins(cfg(1, 1), leaky), 'leak never wins');
+  check(upgradeWins({ ...cfg(0, 0, 'draft'), validation: undefined }, cfg(1, 1)), 'beats a never-validated model');
+
+  const { createServer } = await import('node:http');
+  const have = new Set(['qwen3:8b']); const pulls = [];
+  const srv = createServer((req, res) => {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [...have].map((name) => ({ name, model: name })) }));
+      if (req.url === '/api/pull') { const m = JSON.parse(b).model; pulls.push(m); if (m === 'nope') { res.statusCode = 500; return res.end(JSON.stringify({ error: 'file does not exist' })); } have.add(m.includes(':') ? m : m + ':latest'); return res.end(JSON.stringify({ status: 'success' })); }
+      res.statusCode = 404; res.end();
+    });
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const ep = `http://127.0.0.1:${srv.address().port}/v1`;
+  const blocked = globalThis.fetch; globalThis.fetch = realFetch;
+  check(await ensureModel(ep, 'qwen3:8b') === 'present' && pulls.length === 0, 'model already there: no download');
+  check(await ensureModel(ep, 'qwen3.8:27b') === 'pulled' && pulls[0] === 'qwen3.8:27b', 'missing model is downloaded');
+  check(await ensureModel(ep, 'qwen3.8:27b') === 'present' && pulls.length === 1, 'second time: no download');
+  let err = ''; try { await ensureModel(ep, 'nope'); } catch (e) { err = e.message; }
+  check(/could not download nope: file does not exist/.test(err), 'failed download says why', err);
+  check(await ensureModel('http://127.0.0.1:1/v1', 'x') === 'not-ollama', 'no server: left alone');
+  let far = ''; try { await ensureModel('http://10.0.0.5:11434/v1', 'x'); } catch (e) { far = e.message; }
+  check(/not on this machine/.test(far), 'never reaches off this machine');
+  globalThis.fetch = blocked;
+  srv.close();
+}
 
 // ── 6. /team and /learn parsing, last turn pair ─────────────────────
 check(isTeamCommand('/team') && !isTeamCommand('/teams'), '/team recognized exactly');

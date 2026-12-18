@@ -694,6 +694,8 @@ program
   .option('--since <days>', 'learn: how far back to look (default 30)')
   .option('--max <n>', 'learn: most new examples in one run (default 20)')
   .action(async (action: string | undefined, args: string[] = [], opts: TeamOpts) => {
+    // The root program also has --model and takes it first: hand it on.
+    if (!opts.model && typeof program.opts().model === "string") opts.model = program.opts().model;
     await teamCommand(action, args, opts);
   });
 

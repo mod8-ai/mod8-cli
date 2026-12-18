@@ -108,6 +108,67 @@ export async function addSpecialist(name: string, endpoint: string, model: strin
   return cfg;
 }
 
+/**
+ * Make sure an Ollama server on this machine has the model, downloading it
+ * (free) when it is missing.  Other OpenAI-compatible servers (llama.cpp,
+ * vLLM) have no download API: they are left alone.
+ */
+export async function ensureModel(endpoint: string, model: string, log: (s: string) => void = () => {}): Promise<'present' | 'pulled' | 'not-ollama'> {
+  if (!isLoopback(endpoint)) throw new Error(`refused: ${endpoint} is not on this machine`);
+  const base = endpoint.replace(/\/$/, '').replace(/\/v1$/, '');
+  let tags: { models?: Array<{ name: string; model?: string }> };
+  try {
+    const r = await fetch(`${base}/api/tags`, { signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) return 'not-ollama';
+    tags = (await r.json()) as typeof tags;
+  } catch {
+    return 'not-ollama';
+  }
+  const want = model.includes(':') ? model : `${model}:latest`;
+  if ((tags.models ?? []).some((m) => m.name === want || m.model === want)) return 'present';
+  log(`downloading ${model} (free; large models take a while)...`);
+  const r = await fetch(`${base}/api/pull`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, stream: false }),
+    signal: AbortSignal.timeout(2 * 3600_000),
+  });
+  const j = (await r.json().catch(() => ({}))) as { status?: string; error?: string };
+  if (!r.ok || j.status !== 'success') throw new Error(`could not download ${model}: ${j.error ?? `HTTP ${r.status}`}`);
+  return 'pulled';
+}
+
+/** Passed unseen jobs, all kinds together. */
+export function passedJobs(v: Validation | undefined): number {
+  return v ? Object.values(v.byKind).reduce((n, k) => n + k.specialist, 0) : 0;
+}
+
+/**
+ * An upgrade replaces the current model only when it is clean (no leaks, no
+ * external calls), takes at least as many job kinds, and passes at least as
+ * many unseen jobs.  A current model that was never validated loses to any
+ * clean validated one.
+ */
+export function upgradeWins(current: SpecialistConfig, next: SpecialistConfig): boolean {
+  const nv = next.validation;
+  if (!nv || nv.leaks.length || nv.externalCalls || next.status !== 'validated') return false;
+  if (!current.validation || current.status !== 'validated') return true;
+  return next.enabledFor.length >= current.enabledFor.length && passedJobs(nv) >= passedJobs(current.validation);
+}
+
+/** Move the winning candidate in; the old model stays as <name>-prev, off real work. */
+export async function swapSpecialist(name: string, current: SpecialistConfig, next: SpecialistConfig): Promise<void> {
+  const prev: SpecialistConfig = { ...current, name: `${name}-prev`, enabledFor: [], status: current.status === 'validated' ? 'not-validated' : current.status };
+  await writeJson(specPath(`${name}-prev`), prev);
+  await writeJson(specPath(name), { ...next, name });
+  await removeSpecialist(next.name);
+}
+
+export async function removeSpecialist(name: string): Promise<void> {
+  const { promises: fs } = await import('node:fs');
+  await fs.rm(specPath(name), { force: true });
+}
+
 export async function getSpecialist(name: string): Promise<SpecialistConfig | null> {
   return readJson<SpecialistConfig | null>(specPath(name), null);
 }

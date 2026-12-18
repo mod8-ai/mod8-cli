@@ -28,7 +28,7 @@ import { buildTaskSet, estimateCost, loadTaskSet, type TaskKind } from '../team/
 import { dryRun, listExperiments, renderExperiment, runExperiment } from '../team/experiment.js';
 import { loadTeam, repoRoot, saveTeam } from '../team/paths.js';
 import { addExample, adminDecide, decideExample, forgetProject, listExamples, scrubThenCheck, type Scope } from '../team/examples.js';
-import { addSpecialist, getSpecialist, listSpecialists, specialistLine, startStubServer, TEST_LAB_ESTIMATE, validateSpecialist } from '../team/specialist.js';
+import { addSpecialist, ensureModel, getSpecialist, passedJobs, removeSpecialist, swapSpecialist, upgradeWins, listSpecialists, specialistLine, startStubServer, TEST_LAB_ESTIMATE, validateSpecialist } from '../team/specialist.js';
 import { cardIdea, loadIdeas, refreshIdeas, setIdeaState } from '../team/improve.js';
 import { renderTeamView, resolveMember, teamView } from '../team/view.js';
 import { consentFor, consentScreen, getLearning, learnFromRepo, NoConsentError, renderLearn, setConsent, setSources } from '../team/learning.js';
@@ -366,7 +366,8 @@ async function specialist(args: string[], opts: TeamOpts): Promise<void> {
   if (sub === 'add') {
     if (!name || !opts.endpoint || !opts.model) return fail('usage: mod8 team specialist add <name> --endpoint http://127.0.0.1:11434/v1 --model qwen2.5-coder:7b');
     const c = await addSpecialist(name, opts.endpoint, opts.model);
-    return say(`${c.name}: added as draft (${c.endpoint}, ${c.model}). It takes no real work until: mod8 team specialist validate ${c.name}`);
+    const got = await ensureModel(c.endpoint, c.model, (s) => process.stderr.write(s + '\n'));
+    return say(`${c.name}: added as draft (${c.endpoint}, ${c.model}${got === 'pulled' ? ', downloaded' : ''}). It takes no real work until: mod8 team specialist validate ${c.name}`);
   }
   if (!sub || sub === 'list') {
     const all = await listSpecialists();
@@ -388,6 +389,30 @@ async function specialist(args: string[], opts: TeamOpts): Promise<void> {
     const v = await validateSpecialist(name, root, { baseline, perKind: opts.perKind ? Number(opts.perKind) : undefined, simulated: !!baseline?.local || !baseline, log: (s) => process.stderr.write(s + '\n') });
     return opts.json ? json(v) : say(renderValidation(name, v));
   }
+  if (sub === 'upgrade') {
+    if (!name || !opts.model) return fail('usage: mod8 team specialist upgrade <name> --model <newer model> [--baseline <member>]');
+    const cur = await getSpecialist(name);
+    if (!cur) return fail(`no specialist ${name}`);
+    if (cur.model === opts.model) return fail(`${name} already runs ${opts.model}`);
+    const log = (s: string) => process.stderr.write(s + '\n');
+    const cand = await addSpecialist(`${name}-next`, cur.endpoint, opts.model);
+    try {
+      await ensureModel(cand.endpoint, cand.model, log);
+      const baseline = opts.baseline ? parseMember(opts.baseline) : undefined;
+      log(`testing ${opts.model} on the same unseen tasks...`);
+      await validateSpecialist(cand.name, root, { baseline, perKind: opts.perKind ? Number(opts.perKind) : undefined, simulated: !!baseline?.local || !baseline, log });
+      const next = (await getSpecialist(cand.name))!;
+      if (upgradeWins(cur, next)) {
+        await swapSpecialist(name, cur, next);
+        return say(`${name}: upgraded ${cur.model} -> ${next.model} (${passedJobs(next.validation)} vs ${passedJobs(cur.validation)} unseen jobs passed). Old model kept as ${name}-prev.`);
+      }
+      await removeSpecialist(cand.name);
+      return say(`${name}: kept ${cur.model}. ${opts.model} was not better (${passedJobs(next.validation)} vs ${passedJobs(cur.validation)} unseen jobs passed; ${next.validation?.verdict ?? 'no result'}).`);
+    } catch (e) {
+      await removeSpecialist(cand.name);
+      return fail(`${name}: upgrade stopped, ${cur.model} kept: ${(e as Error).message}`);
+    }
+  }
   if (sub === 'simulate') {
     const set = await loadTaskSet(root);
     if (!set) return fail('no task set for this repo yet: mod8 team tasks build');
@@ -407,7 +432,7 @@ async function specialist(args: string[], opts: TeamOpts): Promise<void> {
       await stub.close();
     }
   }
-  fail('usage: mod8 team specialist add | list | validate <name> | simulate | cost');
+  fail('usage: mod8 team specialist add | list | validate <name> | upgrade <name> --model <m> | simulate | cost');
 }
 
 function renderValidation(name: string, v: Awaited<ReturnType<typeof validateSpecialist>>): string {
