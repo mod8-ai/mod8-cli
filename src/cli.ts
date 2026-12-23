@@ -43,6 +43,7 @@ import { verifyCommand } from './commands/verify.js';
 import { getMostRecentSession } from './storage/sessions.js';
 import { addProviderCommand } from './commands/addProvider.js';
 import { publish as publishCommand } from './commands/publish.js';
+import { promote as promoteCommand, site as siteCommand } from './commands/promote.js';
 import { listProvidersCommand } from './commands/providers.js';
 import { devHostAsk } from './commands/devHostAsk.js';
 import { devResolve } from './commands/devResolve.js';
@@ -542,6 +543,33 @@ program
       confirm: !!opts.confirm,
       ...(opts.slug ? { slug: opts.slug } : {}),
       ...(opts.dir ? { dir: opts.dir } : {}),
+      ...(opts.domain ? { domain: opts.domain } : {}),
+    });
+  });
+
+// Demo → production.  publish always lands on the demo link; these two show
+// and move what is live on the project's real domain.
+program
+  .command('site')
+  .description('Show a site\'s demo link, its production domain, and whether the demo has changes that are not live yet')
+  .option('--slug <name>', 'The site (default: this project\'s name)')
+  .option('--json', 'Print as JSON')
+  .action(async (opts: { slug?: string; json?: boolean }) => {
+    await siteCommand({ ...(opts.slug ? { slug: opts.slug } : {}), json: !!opts.json });
+  });
+
+program
+  .command('promote')
+  .description('Go live: copy the demo, exactly as it is now, to the production domain (dry-run by default)')
+  .option('--confirm', 'Actually change production (default is dry run — prints the plan only)')
+  .option('--slug <name>', 'The site (default: this project\'s name)')
+  .option('--domain <domain>', 'The real domain — needed the first time, remembered after')
+  .option('--rollback', 'Put the version that was live before back, instead of the demo')
+  .action(async (opts: { confirm?: boolean; slug?: string; domain?: string; rollback?: boolean }) => {
+    await promoteCommand({
+      confirm: !!opts.confirm,
+      rollback: !!opts.rollback,
+      ...(opts.slug ? { slug: opts.slug } : {}),
       ...(opts.domain ? { domain: opts.domain } : {}),
     });
   });

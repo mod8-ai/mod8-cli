@@ -1,0 +1,55 @@
+name: behavior — mod8 site / mod8 promote (demo → production)
+description: |
+  `mod8 publish` always lands on the demo link, <slug>.apps.mod8.ai.
+  `mod8 site` shows the demo link and what is live on the real domain.
+  `mod8 promote` copies the demo, exactly as it is, to the real domain —
+  dry run by default, real only with --confirm AND a logged-in account.
+
+  The full flow (go live, demo ahead, rollback) runs against a fake sites
+  service in test/promote.test.mjs.  This spec pins what a person trips
+  over before any network call:
+    - both commands are listed in --help
+    - neither works without `mod8 login`, and says so
+    - reserved slugs are refused
+
+tests:
+  - name: help lists site and promote
+    shell: 'mod8 --help'
+    expect:
+      stdout_contains:
+        - 'site'
+        - 'promote'
+        - 'Go live'
+      exit_code: 0
+
+  - name: promote help says it is a dry run by default
+    shell: 'mod8 promote --help'
+    expect:
+      stdout_contains:
+        - '--confirm'
+        - '--rollback'
+        - '--domain'
+        - 'dry run'
+      exit_code: 0
+
+  - name: site without login tells the user to log in
+    shell: 'mod8 site --slug myapp'
+    expect:
+      stderr_contains:
+        - 'not logged in'
+        - 'mod8 login'
+      exit_code: 2
+
+  - name: promote --confirm without login changes nothing
+    shell: 'mod8 promote --slug myapp --domain example.com --confirm'
+    expect:
+      stderr_contains:
+        - 'not logged in'
+      exit_code: 2
+
+  - name: promote refuses a reserved slug
+    shell: 'mod8 promote --slug admin --confirm'
+    expect:
+      stderr_contains:
+        - 'reserved'
+      exit_code: 2

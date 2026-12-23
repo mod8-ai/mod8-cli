@@ -177,7 +177,8 @@ export async function publish(opts: PublishOptions): Promise<void> {
       ...(plan.customDomain ? { customDomain: plan.customDomain } : {}),
     });
     process.stdout.write(
-      `\n✓ Published to ${result.url}\n` +
+      `\n✓ Published to the demo link ${result.url}\n` +
+      `  Production is not changed.  When the demo is approved: mod8 promote --slug ${plan.slug}\n` +
       (result.alreadyExisted
         ? `  (site updated — same slug as before)\n`
         : `  (new site — first publish for this slug)\n`)
